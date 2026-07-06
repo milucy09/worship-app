@@ -1,0 +1,16 @@
+# Run with `dart run ffigen --config ffigen.yaml`.
+name: MmimChordAnalyzerBindings
+description: |
+  Bindings for `src/mmim_chord_analyzer.h`.
+
+  Regenerate bindings with `dart run ffigen --config ffigen.yaml`.
+output: 'lib/mmim_chord_analyzer_bindings_generated.dart'
+headers:
+  entry-points:
+    - 'src/mmim_chord_analyzer.h'
+  include-directives:
+    - 'src/mmim_chord_analyzer.h'
+ffi-native:
+comments:
+  style: any
+  length: full

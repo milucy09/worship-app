@@ -1,0 +1,5 @@
+<!-- Add these inside the main <dict> in ios/Runner/Info.plist. -->
+<key>NSMicrophoneUsageDescription</key>
+<string>Worship Team Chords uses audio input to tune a guitar or bass.</string>
+<key>NSCameraUsageDescription</key>
+<string>Worship Team Chords uses the camera to scan song QR codes.</string>
