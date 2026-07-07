@@ -12,6 +12,7 @@ import '../core/settings_controller.dart';
 import '../core/song_content_normalizer.dart';
 import '../models/lineup.dart';
 import '../models/song.dart';
+import '../services/team_live_sync_service.dart';
 import '../widgets/premium_gate.dart';
 import '../widgets/zoomable_chord_sheet_view.dart';
 import 'video_practice_screen.dart';
@@ -27,9 +28,13 @@ class LiveLineupPlayerScreen extends StatefulWidget {
   const LiveLineupPlayerScreen({
     super.key,
     required this.lineup,
+    this.teamLiveSessionCode,
+    this.isTeamLiveLeader = false,
   });
 
   final WorshipLineup lineup;
+  final String? teamLiveSessionCode;
+  final bool isTeamLiveLeader;
 
   @override
   State<LiveLineupPlayerScreen> createState() => _LiveLineupPlayerScreenState();
@@ -40,6 +45,7 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
   static const double _maxFontSize = 100;
 
   final AudioPlayer _player = AudioPlayer();
+  final TeamLiveSyncService _syncService = TeamLiveSyncService();
 
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<Duration?>? _durationSub;
@@ -66,9 +72,19 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
 
   LiveLineupViewMode _viewMode = LiveLineupViewMode.lyricsAndChords;
 
+  bool get _isTeamLiveLeader {
+    return widget.isTeamLiveLeader &&
+        widget.teamLiveSessionCode != null &&
+        widget.teamLiveSessionCode!.trim().isNotEmpty;
+  }
+
   @override
   void initState() {
     super.initState();
+
+    if (_isTeamLiveLeader) {
+      _focusLiveMode = true;
+    }
 
     _positionSub = _player.positionStream.listen((position) {
       if (!mounted) return;
@@ -100,8 +116,51 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
     _positionSub?.cancel();
     _durationSub?.cancel();
     _stateSub?.cancel();
+
+    if (_isTeamLiveLeader) {
+      unawaited(
+        _syncService.endSession(widget.teamLiveSessionCode!).catchError(
+              (_) {},
+            ),
+      );
+    }
+
     _player.dispose();
     super.dispose();
+  }
+
+  String _viewModeToString(LiveLineupViewMode mode) {
+    switch (mode) {
+      case LiveLineupViewMode.chordsOnly:
+        return 'chordsOnly';
+      case LiveLineupViewMode.keyProgression:
+        return 'keyProgression';
+      case LiveLineupViewMode.lyricsAndChords:
+        return 'lyricsAndChords';
+    }
+  }
+
+  void _syncLeaderState({
+    int? currentIndex,
+    String? liveKey,
+    String? viewMode,
+    double? fontSize,
+    bool? focusLiveMode,
+  }) {
+    if (!_isTeamLiveLeader) return;
+
+    unawaited(
+      _syncService
+          .updateSession(
+            sessionCode: widget.teamLiveSessionCode!,
+            currentIndex: currentIndex,
+            liveKey: liveKey,
+            viewMode: viewMode,
+            fontSize: fontSize,
+            focusLiveMode: focusLiveMode,
+          )
+          .catchError((_) {}),
+    );
   }
 
   double _clampFontSize(num value) {
@@ -114,9 +173,13 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
   }
 
   void _setLiveFontSize(double value) {
+    final nextFontSize = _clampFontSize(value);
+
     setState(() {
-      _liveFontSize = _clampFontSize(value);
+      _liveFontSize = nextFontSize;
     });
+
+    _syncLeaderState(fontSize: nextFontSize);
   }
 
   void _resetLiveFontSize(SettingsController settings) {
@@ -141,16 +204,45 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
     return song?.originalKey ?? 'C';
   }
 
+  String _liveKeyForIndex({
+    required int index,
+    required AppStore store,
+  }) {
+    if (index < 0 || index >= widget.lineup.entries.length) {
+      return 'C';
+    }
+
+    final entry = widget.lineup.entries[index];
+    final song = store.songByUid(entry.songUid);
+
+    return _liveKeyFor(
+      index: index,
+      entry: entry,
+      song: song,
+    );
+  }
+
   void _setCurrentLiveKey(String key) {
     setState(() {
       _liveKeyOverrides[_currentIndex] = key;
     });
+
+    _syncLeaderState(liveKey: key);
   }
 
   void _resetCurrentLiveKey() {
+    final store = context.read<AppStore>();
+
     setState(() {
       _liveKeyOverrides.remove(_currentIndex);
     });
+
+    _syncLeaderState(
+      liveKey: _liveKeyForIndex(
+        index: _currentIndex,
+        store: store,
+      ),
+    );
   }
 
   void _transposeCurrentKey({
@@ -210,9 +302,20 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
       return;
     }
 
+    final store = context.read<AppStore>();
+    final nextLiveKey = _liveKeyForIndex(
+      index: index,
+      store: store,
+    );
+
     setState(() {
       _currentIndex = index;
     });
+
+    _syncLeaderState(
+      currentIndex: index,
+      liveKey: nextLiveKey,
+    );
   }
 
   Future<void> _togglePlay() async {
@@ -245,6 +348,30 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
     await _player.seek(
       Duration(milliseconds: targetMs.toInt()),
     );
+  }
+
+  void _setViewMode(LiveLineupViewMode mode) {
+    setState(() {
+      _viewMode = mode;
+    });
+
+    _syncLeaderState(
+      viewMode: _viewModeToString(mode),
+    );
+  }
+
+  void _setFocusLiveMode(bool value) {
+    setState(() {
+      _focusLiveMode = value;
+
+      if (_focusLiveMode) {
+        _showAudioPanel = false;
+        _showKeyPanel = false;
+        _showFontPanel = false;
+      }
+    });
+
+    _syncLeaderState(focusLiveMode: value);
   }
 
   void _openVideoPractice({
@@ -403,7 +530,8 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
     final currentFontSize = _fontSizeFrom(settings);
     final hasAudio = (song?.audioPath ?? '').isNotEmpty;
     final originalKey = song?.originalKey ?? 'C';
-    final lineupKey = entry.keyOverride.isEmpty ? originalKey : entry.keyOverride;
+    final lineupKey =
+        entry.keyOverride.isEmpty ? originalKey : entry.keyOverride;
 
     return Scaffold(
       appBar: _focusLiveMode
@@ -419,7 +547,9 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    'Song ${_currentIndex + 1} of ${widget.lineup.entries.length}',
+                    _isTeamLiveLeader
+                        ? 'Team Live Code: ${widget.teamLiveSessionCode} • Song ${_currentIndex + 1}/${widget.lineup.entries.length}'
+                        : 'Song ${_currentIndex + 1}/${widget.lineup.entries.length}',
                     style: Theme.of(context).textTheme.labelSmall,
                   ),
                 ],
@@ -523,12 +653,7 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
                 IconButton(
                   tooltip: 'Live focus',
                   onPressed: () {
-                    setState(() {
-                      _focusLiveMode = true;
-                      _showAudioPanel = false;
-                      _showKeyPanel = false;
-                      _showFontPanel = false;
-                    });
+                    _setFocusLiveMode(true);
                   },
                   icon: const Icon(Icons.fullscreen),
                 ),
@@ -548,6 +673,7 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
             )
           : Column(
               children: [
+                if (_isTeamLiveLeader) _buildTeamLiveBanner(context),
                 _buildSongHeader(
                   context: context,
                   song: song,
@@ -599,6 +725,42 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
     );
   }
 
+  Widget _buildTeamLiveBanner(BuildContext context) {
+    return Material(
+      color: Theme.of(context).colorScheme.primaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+        child: Row(
+          children: [
+            const Icon(Icons.groups_2),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Team Live Code: ${widget.teamLiveSessionCode}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () async {
+                await _syncService.endSession(widget.teamLiveSessionCode!);
+
+                if (!context.mounted) return;
+
+                Navigator.of(context).pop();
+              },
+              icon: const Icon(Icons.stop_circle_outlined),
+              label: const Text('End'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildFocusLiveBody({
     required BuildContext context,
     required String songTitle,
@@ -624,9 +786,7 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
                   IconButton.filledTonal(
                     tooltip: 'Exit live focus',
                     onPressed: () {
-                      setState(() {
-                        _focusLiveMode = false;
-                      });
+                      _setFocusLiveMode(false);
                     },
                     icon: const Icon(Icons.fullscreen_exit),
                   ),
@@ -665,6 +825,29 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
             ),
           ),
         ),
+        if (_isTeamLiveLeader)
+          Material(
+            color: Theme.of(context).colorScheme.primaryContainer,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 5, 12, 5),
+              child: Row(
+                children: [
+                  const Icon(Icons.groups_2, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Team Live Code: ${widget.teamLiveSessionCode}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         Expanded(
           child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 110),
@@ -998,12 +1181,6 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              'Changed key stays while you use Previous or Next during this live session.',
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.labelSmall,
-            ),
           ],
         ),
       ),
@@ -1090,10 +1267,6 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
                 ),
               ],
             ),
-            Text(
-              'Font size stays when you press Previous or Next.',
-              style: Theme.of(context).textTheme.labelSmall,
-            ),
           ],
         ),
       ),
@@ -1140,9 +1313,7 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
     return InkWell(
       borderRadius: BorderRadius.circular(14),
       onTap: () {
-        setState(() {
-          _viewMode = value;
-        });
+        _setViewMode(value);
       },
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
@@ -1365,51 +1536,9 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
     BuildContext context, {
     required String songTitle,
   }) {
-    final canGoPrevious = _currentIndex > 0;
-    final canGoNext = _currentIndex < widget.lineup.entries.length - 1;
-
-    return SafeArea(
-      top: false,
-      child: Material(
-        elevation: 8,
-        color: Theme.of(context).colorScheme.surface,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-          child: Row(
-            children: [
-              IconButton.filledTonal(
-                tooltip: 'Previous song',
-                onPressed: canGoPrevious
-                    ? () {
-                        _goToIndex(_currentIndex - 1);
-                      }
-                    : null,
-                icon: const Icon(Icons.chevron_left),
-              ),
-              Expanded(
-                child: Text(
-                  '$songTitle ${_currentIndex + 1}/${widget.lineup.entries.length}',
-                  textAlign: TextAlign.center,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w900,
-                      ),
-                ),
-              ),
-              IconButton.filled(
-                tooltip: 'Next song',
-                onPressed: canGoNext
-                    ? () {
-                        _goToIndex(_currentIndex + 1);
-                      }
-                    : null,
-                icon: const Icon(Icons.chevron_right),
-              ),
-            ],
-          ),
-        ),
-      ),
+    return _buildBottomControls(
+      context,
+      songTitle: songTitle,
     );
   }
 

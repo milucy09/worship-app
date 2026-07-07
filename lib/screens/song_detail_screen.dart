@@ -25,12 +25,6 @@ enum SongViewMode {
   keyProgression,
 }
 
-enum LiveContentMode {
-  lyricsAndChords,
-  chordsOnly,
-  keyProgression,
-}
-
 class SongDetailScreen extends StatefulWidget {
   const SongDetailScreen({
     super.key,
@@ -48,6 +42,9 @@ class SongDetailScreen extends StatefulWidget {
 }
 
 class _SongDetailScreenState extends State<SongDetailScreen> {
+  static const double _minFontSize = 10;
+  static const double _maxFontSize = 100;
+
   final AudioPlayer _player = AudioPlayer();
   final SongKeyMemory _songKeyMemory = SongKeyMemory();
 
@@ -68,11 +65,17 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
   bool _loopTrack = false;
   bool _abLoopEnabled = false;
 
+  bool _showAudioPanel = false;
+  bool _showKeyPanel = false;
+  bool _showFontPanel = false;
+  bool _focusMode = false;
+
   Duration? _loopA;
   Duration? _loopB;
 
+  double? _songFontSize;
+
   SongViewMode _viewMode = SongViewMode.lyricsAndChords;
-  LiveContentMode _liveContentMode = LiveContentMode.lyricsAndChords;
 
   @override
   void initState() {
@@ -86,27 +89,27 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         _player.seek(_loopA!);
       }
 
-      if (mounted) {
-        setState(() {
-          _position = position;
-        });
-      }
+      if (!mounted) return;
+
+      setState(() {
+        _position = position;
+      });
     });
 
     _durationSub = _player.durationStream.listen((duration) {
-      if (mounted) {
-        setState(() {
-          _duration = duration ?? Duration.zero;
-        });
-      }
+      if (!mounted) return;
+
+      setState(() {
+        _duration = duration ?? Duration.zero;
+      });
     });
 
     _stateSub = _player.playerStateStream.listen((state) {
-      if (mounted) {
-        setState(() {
-          _playing = state.playing;
-        });
-      }
+      if (!mounted) return;
+
+      setState(() {
+        _playing = state.playing;
+      });
     });
   }
 
@@ -117,6 +120,28 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     _stateSub?.cancel();
     _player.dispose();
     super.dispose();
+  }
+
+  double _fontSizeFrom(SettingsController settings) {
+    _songFontSize ??= settings.fontSize
+        .clamp(
+          _minFontSize,
+          _maxFontSize,
+        )
+        .toDouble();
+
+    return _songFontSize!;
+  }
+
+  void _setSongFontSize(double value) {
+    setState(() {
+      _songFontSize = value
+          .clamp(
+            _minFontSize,
+            _maxFontSize,
+          )
+          .toDouble();
+    });
   }
 
   void _prepareTargetKey({
@@ -218,6 +243,28 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     }
   }
 
+  void _togglePanel(String panel) {
+    setState(() {
+      if (panel == 'audio') {
+        _showAudioPanel = !_showAudioPanel;
+        _showKeyPanel = false;
+        _showFontPanel = false;
+      }
+
+      if (panel == 'key') {
+        _showKeyPanel = !_showKeyPanel;
+        _showAudioPanel = false;
+        _showFontPanel = false;
+      }
+
+      if (panel == 'font') {
+        _showFontPanel = !_showFontPanel;
+        _showAudioPanel = false;
+        _showKeyPanel = false;
+      }
+    });
+  }
+
   void _openVideoPractice({
     required BuildContext context,
     required WorshipSong song,
@@ -229,12 +276,12 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => VideoPracticeScreen(
-          songTitle: song.title,
+          songTitle: SongContentNormalizer.cleanTitle(song.title),
           artist: song.artist,
           keyName: targetKey,
           displayedContent: displayedContent,
           chordsOnlyContent: chordsOnlyContent,
-          fontSize: settings.fontSize,
+          fontSize: _fontSizeFrom(settings),
           chordColor: settings.chordColor,
         ),
       ),
@@ -257,7 +304,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         context: context,
         builder: (_) {
           return _YoutubeUrlDialog(
-            songTitle: song.title,
+            songTitle: SongContentNormalizer.cleanTitle(song.title),
             artist: song.artist,
           );
         },
@@ -297,17 +344,57 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => YoutubePracticeScreen(
-          songTitle: song.title,
+          songTitle: SongContentNormalizer.cleanTitle(song.title),
           artist: song.artist,
           keyName: targetKey,
           youtubeUrl: youtubeUrl!,
           displayedContent: displayedContent,
           chordsOnlyContent: chordsOnlyContent,
-          fontSize: settings.fontSize,
+          fontSize: _fontSizeFrom(settings),
           chordColor: settings.chordColor,
         ),
       ),
     );
+  }
+
+  Future<void> _confirmDeleteSong({
+    required BuildContext context,
+    required WorshipSong song,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Delete song?'),
+          content: Text(
+            'Delete “${SongContentNormalizer.cleanTitle(song.title)}” from this device?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.pop(dialogContext, false);
+              },
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () {
+                Navigator.pop(dialogContext, true);
+              },
+              icon: const Icon(Icons.delete_outline),
+              label: const Text('Delete'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmed == true && context.mounted) {
+      await context.read<AppStore>().deleteSong(song);
+
+      if (context.mounted) {
+        Navigator.of(context).pop();
+      }
+    }
   }
 
   @override
@@ -330,13 +417,13 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
       fallbackKey: widget.initialKey ?? song.originalKey,
     );
 
-    if (!widget.isLiveMode && _loadedPath != song.audioPath) {
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _ensureAudio(song.audioPath),
-      );
-    }
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _ensureAudio(song.audioPath),
+    );
 
+    final displayTitle = SongContentNormalizer.cleanTitle(song.title);
     final targetKey = _targetKey ?? widget.initialKey ?? song.originalKey;
+    final fontSize = _fontSizeFrom(settings);
 
     final normalizedContent = SongContentNormalizer.normalize(song.content);
     final savedYoutubeUrl = _extractYoutubeUrl(normalizedContent);
@@ -355,49 +442,6 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         ? ChordTransposer.flatNotes
         : ChordTransposer.sharpNotes;
 
-    if (widget.isLiveMode) {
-      return _buildLiveMode(
-        context: context,
-        song: song,
-        songUid: song.uid,
-        title: song.title,
-        originalKey: song.originalKey,
-        targetKey: targetKey,
-        notes: notes,
-        displayedContent: displayedContent,
-        chordsOnlyContent: chordsOnlyContent,
-        settings: settings,
-        savedYoutubeUrl: savedYoutubeUrl,
-      );
-    }
-
-    return _buildNormalMode(
-      context: context,
-      song: song,
-      targetKey: targetKey,
-      notes: notes,
-      displayedContent: displayedContent,
-      chordsOnlyContent: chordsOnlyContent,
-      settings: settings,
-      savedYoutubeUrl: savedYoutubeUrl,
-    );
-  }
-
-  Widget _buildLiveMode({
-    required BuildContext context,
-    required WorshipSong song,
-    required String songUid,
-    required String title,
-    required String originalKey,
-    required String targetKey,
-    required List<String> notes,
-    required String displayedContent,
-    required String chordsOnlyContent,
-    required SettingsController settings,
-    required String? savedYoutubeUrl,
-  }) {
-    final currentIndex = _safeNoteIndex(targetKey, notes);
-
     final keyChords = _buildMajorKeyChords(
       key: targetKey,
       notes: notes,
@@ -406,36 +450,33 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     final progressionContent = _extractProgressionBySection(displayedContent);
 
     return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 0,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            Text(
-              'Live key: $targetKey • Original: $originalKey',
-              style: Theme.of(context).textTheme.labelSmall,
-            ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: savedYoutubeUrl == null
-                ? 'Add YouTube practice'
-                : 'Open YouTube practice',
-            onPressed: () async {
-              final allowed = await PremiumGate.requirePremium(
-                context,
-                feature: PremiumFeature.youtubePractice,
-              );
-
-              if (!allowed || !context.mounted) return;
-
-              _openYoutubePractice(
+      appBar: _focusMode
+          ? null
+          : AppBar(
+              titleSpacing: 0,
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    displayTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  Text(
+                    song.artist.isEmpty
+                        ? 'Key $targetKey'
+                        : '${song.artist} • Key $targetKey',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall,
+                  ),
+                ],
+              ),
+              actions: _buildTopActions(
                 context: context,
                 song: song,
                 targetKey: targetKey,
@@ -443,122 +484,50 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                 chordsOnlyContent: chordsOnlyContent,
                 settings: settings,
                 savedYoutubeUrl: savedYoutubeUrl,
-              );
-            },
-            icon: Icon(
-              savedYoutubeUrl == null
-                  ? Icons.smart_display_outlined
-                  : Icons.smart_display,
-            ),
-          ),
-          IconButton(
-            tooltip: 'Practice video',
-            onPressed: () async {
-              final allowed = await PremiumGate.requirePremium(
-                context,
-                feature: PremiumFeature.videoPractice,
-              );
-
-              if (!allowed || !context.mounted) return;
-
-              _openVideoPractice(
-                context: context,
-                song: song,
-                targetKey: targetKey,
-                displayedContent: displayedContent,
-                chordsOnlyContent: chordsOnlyContent,
-                settings: settings,
-              );
-            },
-            icon: const Icon(Icons.videocam_outlined),
-          ),
-          IconButton(
-            tooltip: 'Transpose down',
-            onPressed: () {
-              final index = _safeNoteIndex(targetKey, notes);
-              final newIndex = (index - 1 + notes.length) % notes.length;
-
-              _changeTargetKey(
-                songUid: songUid,
-                key: notes[newIndex],
-              );
-            },
-            icon: const Icon(Icons.remove_circle_outline),
-          ),
-          DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: notes[currentIndex],
-              items: notes
-                  .map(
-                    (key) => DropdownMenuItem(
-                      value: key,
-                      child: Text(key),
-                    ),
-                  )
-                  .toList(),
-              onChanged: (value) {
-                if (value == null) return;
-
-                _changeTargetKey(
-                  songUid: songUid,
-                  key: value,
-                );
-              },
-            ),
-          ),
-          IconButton(
-            tooltip: 'Transpose up',
-            onPressed: () {
-              final index = _safeNoteIndex(targetKey, notes);
-              final newIndex = (index + 1) % notes.length;
-
-              _changeTargetKey(
-                songUid: songUid,
-                key: notes[newIndex],
-              );
-            },
-            icon: const Icon(Icons.add_circle_outline),
-          ),
-          PopupMenuButton<String>(
-            onSelected: (value) async {
-              if (value == 'original') {
-                await _changeTargetKey(
-                  songUid: songUid,
-                  key: originalKey,
-                );
-              }
-
-              if (value == 'edit') {
-                await Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => SongEditorScreen(song: song),
-                  ),
-                );
-              }
-            },
-            itemBuilder: (_) => [
-              const PopupMenuItem(
-                value: 'edit',
-                child: Text('Edit song'),
               ),
-              PopupMenuItem(
-                value: 'original',
-                child: Text('Back to original $originalKey'),
-              ),
-            ],
-          ),
-        ],
-      ),
+            ),
       body: Column(
         children: [
+          if (_focusMode)
+            _buildFocusTopBar(
+              context: context,
+              song: song,
+              title: displayTitle,
+              targetKey: targetKey,
+              displayedContent: displayedContent,
+              chordsOnlyContent: chordsOnlyContent,
+              settings: settings,
+              savedYoutubeUrl: savedYoutubeUrl,
+            ),
+          _buildSongHeader(
+            context: context,
+            song: song,
+            title: displayTitle,
+            targetKey: targetKey,
+          ),
+          if (_showAudioPanel) _buildAudioPanel(context),
+          if (_showKeyPanel)
+            _buildKeyPanel(
+              context: context,
+              song: song,
+              targetKey: targetKey,
+              notes: notes,
+              settings: settings,
+            ),
+          if (_showFontPanel)
+            _buildFontPanel(
+              context: context,
+              settings: settings,
+              fontSize: fontSize,
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-            child: _buildLiveViewSelector(),
+            child: _buildViewSelector(),
           ),
           Expanded(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 120),
-              child: _buildLiveSelectedView(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 100),
+              child: _buildSelectedView(
                 context: context,
                 displayedContent: displayedContent,
                 chordsOnlyContent: chordsOnlyContent,
@@ -566,6 +535,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                 targetKey: targetKey,
                 keyChords: keyChords,
                 progressionContent: progressionContent,
+                fontSize: fontSize,
               ),
             ),
           ),
@@ -574,41 +544,870 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     );
   }
 
-  Widget _buildLiveViewSelector() {
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: SegmentedButton<LiveContentMode>(
-        showSelectedIcon: false,
-        segments: const [
-          ButtonSegment<LiveContentMode>(
-            value: LiveContentMode.lyricsAndChords,
-            icon: Icon(Icons.library_music),
-            label: Text('Lyrics + Chords'),
-          ),
-          ButtonSegment<LiveContentMode>(
-            value: LiveContentMode.chordsOnly,
-            icon: Icon(Icons.grid_view),
-            label: Text('Chords Only'),
-          ),
-          ButtonSegment<LiveContentMode>(
-            value: LiveContentMode.keyProgression,
-            icon: Icon(Icons.account_tree_outlined),
-            label: Text('Key + Progression'),
-          ),
-        ],
-        selected: <LiveContentMode>{_liveContentMode},
-        onSelectionChanged: (selection) {
-          if (selection.isEmpty) return;
+  List<Widget> _buildTopActions({
+    required BuildContext context,
+    required WorshipSong song,
+    required String targetKey,
+    required String displayedContent,
+    required String chordsOnlyContent,
+    required SettingsController settings,
+    required String? savedYoutubeUrl,
+  }) {
+    final hasAudio = (song.audioPath ?? '').trim().isNotEmpty;
 
+    return [
+      _toolbarIcon(
+        tooltip: 'MP3 / Audio',
+        selected: _showAudioPanel,
+        icon: hasAudio ? Icons.audio_file : Icons.audio_file_outlined,
+        onPressed: () {
+          _togglePanel('audio');
+        },
+      ),
+      _toolbarIcon(
+        tooltip: 'Key',
+        selected: _showKeyPanel,
+        icon: Icons.music_note,
+        onPressed: () {
+          _togglePanel('key');
+        },
+      ),
+      _toolbarIcon(
+        tooltip: savedYoutubeUrl == null
+            ? 'Add YouTube practice'
+            : 'Open YouTube practice',
+        icon: savedYoutubeUrl == null
+            ? Icons.smart_display_outlined
+            : Icons.smart_display,
+        onPressed: () async {
+          final allowed = await PremiumGate.requirePremium(
+            context,
+            feature: PremiumFeature.youtubePractice,
+          );
+
+          if (!allowed || !context.mounted) return;
+
+          _openYoutubePractice(
+            context: context,
+            song: song,
+            targetKey: targetKey,
+            displayedContent: displayedContent,
+            chordsOnlyContent: chordsOnlyContent,
+            settings: settings,
+            savedYoutubeUrl: savedYoutubeUrl,
+          );
+        },
+      ),
+      _toolbarIcon(
+        tooltip: 'Practice recording',
+        icon: Icons.videocam_outlined,
+        onPressed: () async {
+          final allowed = await PremiumGate.requirePremium(
+            context,
+            feature: PremiumFeature.videoPractice,
+          );
+
+          if (!allowed || !context.mounted) return;
+
+          _openVideoPractice(
+            context: context,
+            song: song,
+            targetKey: targetKey,
+            displayedContent: displayedContent,
+            chordsOnlyContent: chordsOnlyContent,
+            settings: settings,
+          );
+        },
+      ),
+      _toolbarIcon(
+        tooltip: 'Font / Chord Color',
+        selected: _showFontPanel,
+        icon: Icons.format_size,
+        onPressed: () {
+          _togglePanel('font');
+        },
+      ),
+      _toolbarIcon(
+        tooltip: _focusMode ? 'Exit fullscreen' : 'Fullscreen',
+        icon: _focusMode ? Icons.fullscreen_exit : Icons.fullscreen,
+        onPressed: () {
           setState(() {
-            _liveContentMode = selection.first;
+            _focusMode = !_focusMode;
+
+            if (_focusMode) {
+              _showAudioPanel = false;
+              _showKeyPanel = false;
+              _showFontPanel = false;
+            }
           });
         },
+      ),
+      PopupMenuButton<String>(
+        tooltip: 'More',
+        icon: const Icon(Icons.more_vert),
+        onSelected: (value) async {
+          if (value == 'qr') {
+            final allowed = await PremiumGate.requirePremium(
+              context,
+              feature: PremiumFeature.qrShare,
+            );
+
+            if (!allowed || !context.mounted) return;
+
+            Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => QrShareScreen(song: song),
+              ),
+            );
+          }
+
+          if (value == 'edit') {
+            await Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => SongEditorScreen(song: song),
+              ),
+            );
+          }
+
+          if (value == 'delete') {
+            await _confirmDeleteSong(
+              context: context,
+              song: song,
+            );
+          }
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(
+            value: 'qr',
+            child: Row(
+              children: [
+                Icon(Icons.qr_code_2),
+                SizedBox(width: 12),
+                Text('Share QR / Barcode'),
+              ],
+            ),
+          ),
+          PopupMenuDivider(),
+          PopupMenuItem(
+            value: 'edit',
+            child: Row(
+              children: [
+                Icon(Icons.edit_outlined),
+                SizedBox(width: 12),
+                Text('Edit Song'),
+              ],
+            ),
+          ),
+          PopupMenuItem(
+            value: 'delete',
+            child: Row(
+              children: [
+                Icon(Icons.delete_outline),
+                SizedBox(width: 12),
+                Text('Delete Song'),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ];
+  }
+
+  Widget _toolbarIcon({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onPressed,
+    bool selected = false,
+  }) {
+    return IconButton(
+      tooltip: tooltip,
+      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints.tightFor(
+        width: 34,
+        height: 48,
+      ),
+      color: selected ? Theme.of(context).colorScheme.primary : null,
+      onPressed: onPressed,
+      icon: Icon(icon),
+    );
+  }
+
+  Widget _buildFocusTopBar({
+    required BuildContext context,
+    required WorshipSong song,
+    required String title,
+    required String targetKey,
+    required String displayedContent,
+    required String chordsOnlyContent,
+    required SettingsController settings,
+    required String? savedYoutubeUrl,
+  }) {
+    return SafeArea(
+      bottom: false,
+      child: Material(
+        color: Theme.of(context).colorScheme.surface,
+        elevation: 2,
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: 'Exit fullscreen',
+              onPressed: () {
+                setState(() {
+                  _focusMode = false;
+                });
+              },
+              icon: const Icon(Icons.fullscreen_exit),
+            ),
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w900,
+                    ),
+              ),
+            ),
+            ..._buildTopActions(
+              context: context,
+              song: song,
+              targetKey: targetKey,
+              displayedContent: displayedContent,
+              chordsOnlyContent: chordsOnlyContent,
+              settings: settings,
+              savedYoutubeUrl: savedYoutubeUrl,
+            ),
+          ],
+        ),
       ),
     );
   }
 
-  Widget _buildLiveSelectedView({
+  Widget _buildSongHeader({
+    required BuildContext context,
+    required WorshipSong song,
+    required String title,
+    required String targetKey,
+  }) {
+    return Material(
+      color: Theme.of(context).colorScheme.surface,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+        child: Row(
+          children: [
+            CircleAvatar(
+              child: Text(
+                targetKey,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w900,
+                        ),
+                  ),
+                  Text(
+                    [
+                      if (song.artist.trim().isNotEmpty) song.artist.trim(),
+                      'Live key: $targetKey',
+                      'Original: ${song.originalKey}',
+                    ].join(' • '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelMedium,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAudioPanel(BuildContext context) {
+    final hasAudio = (_loadedPath ?? '').trim().isNotEmpty;
+
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.audio_file),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Practice MP3 / Audio',
+                    style: TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Close audio',
+                  onPressed: () {
+                    setState(() {
+                      _showAudioPanel = false;
+                    });
+                  },
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+            if (_audioError != null)
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  _audioError!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                ),
+              )
+            else if (!hasAudio)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(12, 4, 12, 8),
+                child: Text(
+                  'No attached MP3/audio for this song. Attach MP3/audio in Edit Song first.',
+                  textAlign: TextAlign.center,
+                ),
+              )
+            else
+              _buildAudioPlayer(context),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAudioPlayer(BuildContext context) {
+    final maxMs = _duration.inMilliseconds <= 0
+        ? 1.0
+        : _duration.inMilliseconds.toDouble();
+
+    final positionMs =
+        _position.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
+
+    return Column(
+      children: [
+        LinearProgressIndicator(
+          value: _duration.inMilliseconds <= 0
+              ? 0
+              : (_position.inMilliseconds / _duration.inMilliseconds)
+                  .clamp(0.0, 1.0),
+        ),
+        const SizedBox(height: 8),
+        Text('${_format(_position)} / ${_format(_duration)}'),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            IconButton.filled(
+              onPressed: () async {
+                if (_playing) {
+                  await _player.pause();
+                  return;
+                }
+
+                if (_player.processingState == ProcessingState.completed) {
+                  await _player.seek(Duration.zero);
+                }
+
+                await _player.play();
+              },
+              icon: Icon(
+                _playing ? Icons.pause : Icons.play_arrow,
+              ),
+            ),
+            Expanded(
+              child: Slider(
+                min: 0,
+                max: maxMs,
+                value: positionMs,
+                onChanged: (value) {
+                  _player.seek(
+                    Duration(milliseconds: value.round()),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            PopupMenuButton<double>(
+              tooltip: 'Playback speed',
+              onSelected: (speed) {
+                _player.setSpeed(speed);
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 0.5, child: Text('0.5× speed')),
+                PopupMenuItem(value: 0.75, child: Text('0.75× speed')),
+                PopupMenuItem(value: 1.0, child: Text('1.0× speed')),
+                PopupMenuItem(value: 1.25, child: Text('1.25× speed')),
+                PopupMenuItem(value: 1.5, child: Text('1.5× speed')),
+              ],
+              child: const Chip(
+                avatar: Icon(Icons.speed, size: 18),
+                label: Text('Speed'),
+              ),
+            ),
+            FilterChip(
+              selected: _loopTrack,
+              onSelected: (value) async {
+                setState(() {
+                  _loopTrack = value;
+                });
+
+                await _player.setLoopMode(
+                  value ? LoopMode.one : LoopMode.off,
+                );
+              },
+              avatar: const Icon(Icons.repeat, size: 18),
+              label: const Text('Loop'),
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.first_page, size: 18),
+              label: Text(_loopA == null ? 'Set A' : 'A ${_format(_loopA!)}'),
+              onPressed: () {
+                setState(() {
+                  _loopA = _position;
+
+                  if (_loopB != null && _loopB! <= _position) {
+                    _loopB = null;
+                    _abLoopEnabled = false;
+                  }
+                });
+              },
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.last_page, size: 18),
+              label: Text(_loopB == null ? 'Set B' : 'B ${_format(_loopB!)}'),
+              onPressed: () {
+                if (_loopA == null || _position <= _loopA!) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'Set point A first, then move forward and set point B.',
+                      ),
+                    ),
+                  );
+                  return;
+                }
+
+                setState(() {
+                  _loopB = _position;
+                });
+              },
+            ),
+            FilterChip(
+              selected: _abLoopEnabled,
+              onSelected: _loopA != null && _loopB != null
+                  ? (value) {
+                      setState(() {
+                        _abLoopEnabled = value;
+                      });
+
+                      if (value) {
+                        _player.seek(_loopA!);
+                      }
+                    }
+                  : null,
+              avatar: const Icon(Icons.repeat_one, size: 18),
+              label: const Text('A–B'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildKeyPanel({
+    required BuildContext context,
+    required WorshipSong song,
+    required String targetKey,
+    required List<String> notes,
+    required SettingsController settings,
+  }) {
+    final currentIndex = _safeNoteIndex(targetKey, notes);
+    final safeValue = notes[currentIndex];
+
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.music_note),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Live key: $targetKey',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Close key',
+                  onPressed: () {
+                    setState(() {
+                      _showKeyPanel = false;
+                    });
+                  },
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                IconButton.filledTonal(
+                  tooltip: 'Transpose down',
+                  onPressed: () {
+                    final nextIndex =
+                        (currentIndex - 1 + notes.length) % notes.length;
+
+                    _changeTargetKey(
+                      songUid: song.uid,
+                      key: notes[nextIndex],
+                    );
+                  },
+                  icon: const Icon(Icons.remove),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: safeValue,
+                    decoration: const InputDecoration(
+                      labelText: 'Change key',
+                      prefixIcon: Icon(Icons.tune),
+                    ),
+                    items: notes
+                        .map(
+                          (key) => DropdownMenuItem(
+                            value: key,
+                            child: Text(key),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (value) {
+                      if (value == null) return;
+
+                      _changeTargetKey(
+                        songUid: song.uid,
+                        key: value,
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  tooltip: 'Transpose up',
+                  onPressed: () {
+                    final nextIndex = (currentIndex + 1) % notes.length;
+
+                    _changeTargetKey(
+                      songUid: song.uid,
+                      key: notes[nextIndex],
+                    );
+                  },
+                  icon: const Icon(Icons.add),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                ActionChip(
+                  avatar: const Icon(Icons.restore, size: 18),
+                  label: Text('Original ${song.originalKey}'),
+                  onPressed: () {
+                    _changeTargetKey(
+                      songUid: song.uid,
+                      key: song.originalKey,
+                    );
+                  },
+                ),
+                FilterChip(
+                  selected: settings.preferFlats,
+                  avatar: const Icon(Icons.music_note, size: 18),
+                  label: const Text('Prefer flats'),
+                  onSelected: settings.setPreferFlats,
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFontPanel({
+    required BuildContext context,
+    required SettingsController settings,
+    required double fontSize,
+  }) {
+    const colorChoices = <Color>[
+      Color(0xFF8B5CF6),
+      Color(0xFF60A5FA),
+      Color(0xFF22C55E),
+      Color(0xFFF59E0B),
+      Color(0xFFEF4444),
+      Color(0xFFEC4899),
+      Color(0xFF14B8A6),
+      Color(0xFFFFFFFF),
+    ];
+
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.format_size),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Font size: ${fontSize.round()}px',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
+                TextButton(
+                  onPressed: () {
+                    _setSongFontSize(SettingsController.defaultFontSize);
+                  },
+                  child: const Text('Reset'),
+                ),
+                IconButton(
+                  tooltip: 'Close font',
+                  onPressed: () {
+                    setState(() {
+                      _showFontPanel = false;
+                    });
+                  },
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                IconButton.filledTonal(
+                  tooltip: 'Smaller -10',
+                  onPressed: () {
+                    _setSongFontSize(fontSize - 10);
+                  },
+                  icon: const Icon(Icons.keyboard_double_arrow_left),
+                ),
+                IconButton.filledTonal(
+                  tooltip: 'Smaller -1',
+                  onPressed: () {
+                    _setSongFontSize(fontSize - 1);
+                  },
+                  icon: const Icon(Icons.text_decrease),
+                ),
+                Expanded(
+                  child: Slider(
+                    min: _minFontSize,
+                    max: _maxFontSize,
+                    divisions: 90,
+                    value: fontSize
+                        .clamp(
+                          _minFontSize,
+                          _maxFontSize,
+                        )
+                        .toDouble(),
+                    label: '${fontSize.round()}px',
+                    onChanged: _setSongFontSize,
+                  ),
+                ),
+                IconButton.filledTonal(
+                  tooltip: 'Bigger +1',
+                  onPressed: () {
+                    _setSongFontSize(fontSize + 1);
+                  },
+                  icon: const Icon(Icons.text_increase),
+                ),
+                IconButton.filledTonal(
+                  tooltip: 'Bigger +10',
+                  onPressed: () {
+                    _setSongFontSize(fontSize + 10);
+                  },
+                  icon: const Icon(Icons.keyboard_double_arrow_right),
+                ),
+              ],
+            ),
+            const Divider(height: 22),
+            Row(
+              children: [
+                const Icon(Icons.palette_outlined),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Chord color',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: colorChoices.map((color) {
+                final selected =
+                    settings.chordColor.toARGB32() == color.toARGB32();
+
+                return InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () {
+                    settings.setChordColor(color);
+                  },
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: color,
+                      border: Border.all(
+                        width: selected ? 3 : 1,
+                        color: selected
+                            ? Theme.of(context).colorScheme.primary
+                            : Theme.of(context).colorScheme.outline,
+                      ),
+                    ),
+                    child: selected
+                        ? Icon(
+                            Icons.check,
+                            size: 18,
+                            color: color.computeLuminance() > 0.5
+                                ? Colors.black
+                                : Colors.white,
+                          )
+                        : null,
+                  ),
+                );
+              }).toList(),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildViewSelector() {
+    return Row(
+      children: [
+        Expanded(
+          child: _buildSmallModeButton(
+            value: SongViewMode.lyricsAndChords,
+            icon: Icons.library_music,
+            label: 'Lyrics\n+ Chords',
+          ),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: _buildSmallModeButton(
+            value: SongViewMode.chordsOnly,
+            icon: Icons.grid_view,
+            label: 'Chords\nOnly',
+          ),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: _buildSmallModeButton(
+            value: SongViewMode.keyProgression,
+            icon: Icons.account_tree_outlined,
+            label: 'Key\n+ Prog.',
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSmallModeButton({
+    required SongViewMode value,
+    required IconData icon,
+    required String label,
+  }) {
+    final selected = _viewMode == value;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: () {
+        setState(() {
+          _viewMode = value;
+        });
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(
+          horizontal: 4,
+          vertical: 8,
+        ),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: selected
+              ? Theme.of(context).colorScheme.primaryContainer
+              : Theme.of(context).colorScheme.surfaceContainerHighest,
+          border: Border.all(
+            color: selected
+                ? Theme.of(context).colorScheme.primary
+                : Theme.of(context).colorScheme.outlineVariant,
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 18,
+              color: selected
+                  ? Theme.of(context).colorScheme.primary
+                  : Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 3),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                height: 1.0,
+                fontWeight: selected ? FontWeight.w900 : FontWeight.w700,
+                color: selected
+                    ? Theme.of(context).colorScheme.onPrimaryContainer
+                    : Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSelectedView({
     required BuildContext context,
     required String displayedContent,
     required String chordsOnlyContent,
@@ -616,9 +1415,10 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     required String targetKey,
     required List<String> keyChords,
     required String progressionContent,
+    required double fontSize,
   }) {
-    switch (_liveContentMode) {
-      case LiveContentMode.lyricsAndChords:
+    switch (_viewMode) {
+      case SongViewMode.lyricsAndChords:
         if (displayedContent.trim().isEmpty) {
           return const Padding(
             padding: EdgeInsets.symmetric(vertical: 40),
@@ -630,11 +1430,15 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
 
         return ZoomableChordSheetView(
           content: displayedContent,
-          fontSize: settings.fontSize + 1,
+          fontSize: fontSize,
+          minFontSize: _minFontSize,
+          maxFontSize: _maxFontSize,
+          showControls: false,
+          onFontSizeChanged: _setSongFontSize,
           chordColor: settings.chordColor,
         );
 
-      case LiveContentMode.chordsOnly:
+      case SongViewMode.chordsOnly:
         if (chordsOnlyContent.trim().isEmpty) {
           return const Padding(
             padding: EdgeInsets.symmetric(vertical: 40),
@@ -646,12 +1450,16 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
 
         return ZoomableChordSheetView(
           content: chordsOnlyContent,
-          fontSize: settings.fontSize + 1,
+          fontSize: fontSize,
+          minFontSize: _minFontSize,
+          maxFontSize: _maxFontSize,
+          showControls: false,
+          onFontSizeChanged: _setSongFontSize,
           chordColor: settings.chordColor,
         );
 
-      case LiveContentMode.keyProgression:
-        return _buildLiveProgressionPanel(
+      case SongViewMode.keyProgression:
+        return _buildProgressionPanel(
           context: context,
           targetKey: targetKey,
           keyChords: keyChords,
@@ -660,7 +1468,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     }
   }
 
-  Widget _buildLiveProgressionPanel({
+  Widget _buildProgressionPanel({
     required BuildContext context,
     required String targetKey,
     required List<String> keyChords,
@@ -677,11 +1485,6 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
               'Chords in Key of $targetKey',
               style: Theme.of(context).textTheme.titleSmall,
             ),
-            const SizedBox(height: 6),
-            Text(
-              'Common chords in this key.',
-              style: Theme.of(context).textTheme.labelSmall,
-            ),
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -693,594 +1496,29 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                       label: Text(
                         chord,
                         style: const TextStyle(
-                          fontWeight: FontWeight.w700,
+                          fontWeight: FontWeight.w800,
                         ),
                       ),
                     ),
                   )
                   .toList(),
             ),
-            if (progressionContent.trim().isNotEmpty) ...[
-              const Divider(height: 26),
-              Text(
-                'Song Chord Progression',
-                style: Theme.of(context).textTheme.titleSmall,
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Actual chords used in this song.',
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-              const SizedBox(height: 10),
+            const Divider(height: 26),
+            Text(
+              'Song Chord Progression',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 10),
+            if (progressionContent.trim().isEmpty)
+              const Text('No chord progression found in this song.')
+            else
               SelectableText(
                 progressionContent,
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                       height: 1.45,
-                      fontWeight: FontWeight.w500,
+                      fontWeight: FontWeight.w600,
                     ),
               ),
-            ] else ...[
-              const Divider(height: 26),
-              const Text('No chord progression found in this song.'),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildNormalMode({
-    required BuildContext context,
-    required WorshipSong song,
-    required String targetKey,
-    required List<String> notes,
-    required String displayedContent,
-    required String chordsOnlyContent,
-    required SettingsController settings,
-    required String? savedYoutubeUrl,
-  }) {
-    final keyChords = _buildMajorKeyChords(
-      key: targetKey,
-      notes: notes,
-    );
-
-    final progressionContent = _extractProgressionBySection(displayedContent);
-
-    return Scaffold(
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              song.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            Text(
-              song.artist.isEmpty
-                  ? 'Key $targetKey'
-                  : '${song.artist} • Key $targetKey',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.labelSmall,
-            ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: savedYoutubeUrl == null
-                ? 'Add YouTube practice'
-                : 'Open YouTube practice',
-            onPressed: () async {
-              final allowed = await PremiumGate.requirePremium(
-                context,
-                feature: PremiumFeature.youtubePractice,
-              );
-
-              if (!allowed || !context.mounted) return;
-
-              _openYoutubePractice(
-                context: context,
-                song: song,
-                targetKey: targetKey,
-                displayedContent: displayedContent,
-                chordsOnlyContent: chordsOnlyContent,
-                settings: settings,
-                savedYoutubeUrl: savedYoutubeUrl,
-              );
-            },
-            icon: Icon(
-              savedYoutubeUrl == null
-                  ? Icons.smart_display_outlined
-                  : Icons.smart_display,
-            ),
-          ),
-          IconButton(
-            tooltip: 'Practice video',
-            onPressed: () async {
-              final allowed = await PremiumGate.requirePremium(
-                context,
-                feature: PremiumFeature.videoPractice,
-              );
-
-              if (!allowed || !context.mounted) return;
-
-              _openVideoPractice(
-                context: context,
-                song: song,
-                targetKey: targetKey,
-                displayedContent: displayedContent,
-                chordsOnlyContent: chordsOnlyContent,
-                settings: settings,
-              );
-            },
-            icon: const Icon(Icons.videocam_outlined),
-          ),
-          IconButton(
-            tooltip: 'Share song QR',
-            onPressed: () async {
-              final allowed = await PremiumGate.requirePremium(
-                context,
-                feature: PremiumFeature.qrShare,
-              );
-
-              if (!allowed || !context.mounted) return;
-
-              Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => QrShareScreen(song: song),
-                ),
-              );
-            },
-            icon: const Icon(Icons.qr_code_2),
-          ),
-          PopupMenuButton<String>(
-            onSelected: (value) async {
-              if (value == 'edit') {
-                await Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => SongEditorScreen(song: song),
-                  ),
-                );
-              }
-
-              if (value == 'delete') {
-                final confirmed = await showDialog<bool>(
-                  context: context,
-                  builder: (dialogContext) {
-                    return AlertDialog(
-                      title: const Text('Delete song?'),
-                      content: Text(
-                        'Delete “${song.title}” from this device?',
-                      ),
-                      actions: [
-                        TextButton(
-                          onPressed: () {
-                            Navigator.pop(dialogContext, false);
-                          },
-                          child: const Text('Cancel'),
-                        ),
-                        FilledButton(
-                          onPressed: () {
-                            Navigator.pop(dialogContext, true);
-                          },
-                          child: const Text('Delete'),
-                        ),
-                      ],
-                    );
-                  },
-                );
-
-                if (confirmed == true && context.mounted) {
-                  await context.read<AppStore>().deleteSong(song);
-
-                  if (context.mounted) {
-                    Navigator.of(context).pop();
-                  }
-                }
-              }
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(
-                value: 'edit',
-                child: Text('Edit song'),
-              ),
-              PopupMenuItem(
-                value: 'delete',
-                child: Text('Delete song'),
-              ),
-            ],
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          _buildCompactKeyBar(
-            context: context,
-            songUid: song.uid,
-            songOriginalKey: song.originalKey,
-            targetKey: targetKey,
-            notes: notes,
-            hasAudio: song.audioPath != null,
-          ),
-          if (song.audioPath != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-              child: _buildAudioExpansion(context),
-            ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-            child: _buildViewSelector(),
-          ),
-          Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 28),
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 24),
-                  child: _buildSelectedView(
-                    displayedContent: displayedContent,
-                    chordsOnlyContent: chordsOnlyContent,
-                    settings: settings,
-                    context: context,
-                    targetKey: targetKey,
-                    keyChords: keyChords,
-                    progressionContent: progressionContent,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildCompactKeyBar({
-    required BuildContext context,
-    required String songUid,
-    required String songOriginalKey,
-    required String targetKey,
-    required List<String> notes,
-    required bool hasAudio,
-  }) {
-    final currentIndex = _safeNoteIndex(targetKey, notes);
-
-    return Material(
-      color: Theme.of(context).colorScheme.surface,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-        child: Row(
-          children: [
-            Chip(
-              visualDensity: VisualDensity.compact,
-              label: Text('Key: $targetKey'),
-            ),
-            const SizedBox(width: 8),
-            IconButton.filledTonal(
-              tooltip: 'Transpose down',
-              onPressed: () {
-                final index = _safeNoteIndex(targetKey, notes);
-                final newIndex = (index - 1 + notes.length) % notes.length;
-
-                _changeTargetKey(
-                  songUid: songUid,
-                  key: notes[newIndex],
-                );
-              },
-              icon: const Icon(Icons.remove),
-            ),
-            const SizedBox(width: 4),
-            DropdownButtonHideUnderline(
-              child: DropdownButton<String>(
-                value: notes[currentIndex],
-                items: notes
-                    .map(
-                      (key) => DropdownMenuItem(
-                        value: key,
-                        child: Text(key),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (value) {
-                  if (value == null) return;
-
-                  _changeTargetKey(
-                    songUid: songUid,
-                    key: value,
-                  );
-                },
-              ),
-            ),
-            const SizedBox(width: 4),
-            IconButton.filledTonal(
-              tooltip: 'Transpose up',
-              onPressed: () {
-                final index = _safeNoteIndex(targetKey, notes);
-                final newIndex = (index + 1) % notes.length;
-
-                _changeTargetKey(
-                  songUid: songUid,
-                  key: notes[newIndex],
-                );
-              },
-              icon: const Icon(Icons.add),
-            ),
-            const SizedBox(width: 8),
-            if (targetKey != songOriginalKey)
-              TextButton.icon(
-                onPressed: () {
-                  _changeTargetKey(
-                    songUid: songUid,
-                    key: songOriginalKey,
-                  );
-                },
-                icon: const Icon(Icons.restore, size: 18),
-                label: Text('Original $songOriginalKey'),
-              ),
-            if (hasAudio)
-              const Padding(
-                padding: EdgeInsets.only(left: 4),
-                child: Icon(Icons.audio_file, size: 20),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildAudioExpansion(BuildContext context) {
-    return Card(
-      child: ExpansionTile(
-        tilePadding: const EdgeInsets.symmetric(horizontal: 14),
-        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-        leading: const Icon(Icons.audio_file),
-        title: const Text('Practice track'),
-        children: [
-          _buildAudioPlayer(context),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildViewSelector() {
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: SegmentedButton<SongViewMode>(
-        showSelectedIcon: false,
-        segments: const [
-          ButtonSegment<SongViewMode>(
-            value: SongViewMode.lyricsAndChords,
-            icon: Icon(Icons.library_music),
-            label: Text('Lyrics + Chords'),
-          ),
-          ButtonSegment<SongViewMode>(
-            value: SongViewMode.chordsOnly,
-            icon: Icon(Icons.grid_view),
-            label: Text('Chords Only'),
-          ),
-          ButtonSegment<SongViewMode>(
-            value: SongViewMode.keyProgression,
-            icon: Icon(Icons.account_tree_outlined),
-            label: Text('Key + Progression'),
-          ),
-        ],
-        selected: <SongViewMode>{_viewMode},
-        onSelectionChanged: (selection) {
-          if (selection.isEmpty) return;
-
-          setState(() {
-            _viewMode = selection.first;
-          });
-        },
-      ),
-    );
-  }
-
-  Widget _buildSelectedView({
-    required BuildContext context,
-    required String displayedContent,
-    required String chordsOnlyContent,
-    required SettingsController settings,
-    required String targetKey,
-    required List<String> keyChords,
-    required String progressionContent,
-  }) {
-    switch (_viewMode) {
-      case SongViewMode.lyricsAndChords:
-        return ZoomableChordSheetView(
-          content: displayedContent,
-          fontSize: settings.fontSize,
-          chordColor: settings.chordColor,
-        );
-
-      case SongViewMode.chordsOnly:
-        if (chordsOnlyContent.trim().isEmpty) {
-          return const Padding(
-            padding: EdgeInsets.symmetric(vertical: 36),
-            child: Center(
-              child: Text('No recognizable chords were found.'),
-            ),
-          );
-        }
-
-        return ZoomableChordSheetView(
-          content: chordsOnlyContent,
-          fontSize: settings.fontSize,
-          chordColor: settings.chordColor,
-        );
-
-      case SongViewMode.keyProgression:
-        return _buildLiveProgressionPanel(
-          context: context,
-          targetKey: targetKey,
-          keyChords: keyChords,
-          progressionContent: progressionContent,
-        );
-    }
-  }
-
-  Widget _buildAudioPlayer(BuildContext context) {
-    if (_audioError != null) {
-      return Card(
-        color: Theme.of(context).colorScheme.errorContainer,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Text(_audioError!),
-        ),
-      );
-    }
-
-    final maxMs = _duration.inMilliseconds <= 0
-        ? 1.0
-        : _duration.inMilliseconds.toDouble();
-
-    final positionMs =
-        _position.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          children: [
-            Row(
-              children: [
-                IconButton.filled(
-                  onPressed: () async {
-                    if (_playing) {
-                      await _player.pause();
-                      return;
-                    }
-
-                    if (_player.processingState == ProcessingState.completed) {
-                      await _player.seek(Duration.zero);
-                    }
-
-                    await _player.play();
-                  },
-                  icon: Icon(
-                    _playing ? Icons.pause : Icons.play_arrow,
-                  ),
-                ),
-                Expanded(
-                  child: Slider(
-                    min: 0,
-                    max: maxMs,
-                    value: positionMs,
-                    onChanged: (value) {
-                      _player.seek(
-                        Duration(milliseconds: value.round()),
-                      );
-                    },
-                  ),
-                ),
-                Text('${_format(_position)} / ${_format(_duration)}'),
-              ],
-            ),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                PopupMenuButton<double>(
-                  tooltip: 'Playback speed',
-                  onSelected: (speed) {
-                    _player.setSpeed(speed);
-                  },
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 0.5, child: Text('0.5× speed')),
-                    PopupMenuItem(value: 0.75, child: Text('0.75× speed')),
-                    PopupMenuItem(value: 1.0, child: Text('1.0× speed')),
-                    PopupMenuItem(value: 1.25, child: Text('1.25× speed')),
-                    PopupMenuItem(value: 1.5, child: Text('1.5× speed')),
-                  ],
-                  child: const Chip(
-                    avatar: Icon(Icons.speed, size: 18),
-                    label: Text('Speed'),
-                  ),
-                ),
-                FilterChip(
-                  selected: _loopTrack,
-                  onSelected: (value) async {
-                    setState(() {
-                      _loopTrack = value;
-                    });
-
-                    await _player.setLoopMode(
-                      value ? LoopMode.one : LoopMode.off,
-                    );
-                  },
-                  avatar: const Icon(Icons.repeat, size: 18),
-                  label: const Text('Loop track'),
-                ),
-                ActionChip(
-                  avatar: const Icon(Icons.first_page, size: 18),
-                  label:
-                      Text(_loopA == null ? 'Set A' : 'A ${_format(_loopA!)}'),
-                  onPressed: () {
-                    setState(() {
-                      _loopA = _position;
-
-                      if (_loopB != null && _loopB! <= _position) {
-                        _loopB = null;
-                        _abLoopEnabled = false;
-                      }
-                    });
-                  },
-                ),
-                ActionChip(
-                  avatar: const Icon(Icons.last_page, size: 18),
-                  label:
-                      Text(_loopB == null ? 'Set B' : 'B ${_format(_loopB!)}'),
-                  onPressed: () {
-                    if (_loopA == null || _position <= _loopA!) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text(
-                            'Set point A first, then move forward and set point B.',
-                          ),
-                        ),
-                      );
-                      return;
-                    }
-
-                    setState(() {
-                      _loopB = _position;
-                    });
-                  },
-                ),
-                FilterChip(
-                  selected: _abLoopEnabled,
-                  onSelected: _loopA != null && _loopB != null
-                      ? (value) {
-                          setState(() {
-                            _abLoopEnabled = value;
-                          });
-
-                          if (value) {
-                            _player.seek(_loopA!);
-                          }
-                        }
-                      : null,
-                  avatar: const Icon(Icons.repeat_one, size: 18),
-                  label: const Text('A–B loop'),
-                ),
-                ActionChip(
-                  avatar: const Icon(Icons.clear, size: 18),
-                  label: const Text('Clear A–B'),
-                  onPressed: _loopA == null && _loopB == null
-                      ? null
-                      : () {
-                          setState(() {
-                            _loopA = null;
-                            _loopB = null;
-                            _abLoopEnabled = false;
-                          });
-                        },
-                ),
-              ],
-            ),
           ],
         ),
       ),

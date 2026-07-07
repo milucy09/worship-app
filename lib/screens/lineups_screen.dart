@@ -3,13 +3,36 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../core/app_store.dart';
+import '../core/settings_controller.dart';
 import '../models/lineup.dart';
 import '../models/song.dart';
+import '../services/team_live_sync_service.dart';
 import 'live_lineup_player_screen.dart';
 import 'song_detail_screen.dart';
+import 'team_live_join_screen.dart';
+import '../models/team_live_session.dart';
 
 class LineupsScreen extends StatelessWidget {
   const LineupsScreen({super.key});
+
+  String _initialKeyForLineup({
+    required BuildContext context,
+    required WorshipLineup lineup,
+  }) {
+    if (lineup.entries.isEmpty) {
+      return 'C';
+    }
+
+    final store = context.read<AppStore>();
+    final firstEntry = lineup.entries.first;
+    final firstSong = store.songByUid(firstEntry.songUid);
+
+    if (firstEntry.keyOverride.trim().isNotEmpty) {
+      return firstEntry.keyOverride;
+    }
+
+    return firstSong?.originalKey ?? 'C';
+  }
 
   void _openLiveLineup(
     BuildContext context,
@@ -31,6 +54,111 @@ class LineupsScreen extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  Future<void> _startTeamLive(
+    BuildContext context,
+    WorshipLineup lineup,
+  ) async {
+    if (lineup.entries.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Add songs first before starting Team Live.'),
+        ),
+      );
+      return;
+    }
+
+    final messenger = ScaffoldMessenger.of(context);
+    final navigator = Navigator.of(context);
+
+    try {
+      final settings = context.read<SettingsController>();
+      final store = context.read<AppStore>();
+      final syncService = TeamLiveSyncService();
+
+      final entriesSnapshot = lineup.entries
+          .map(
+            (entry) => TeamLiveLineupEntrySnapshot(
+              songUid: entry.songUid,
+              leader: entry.leader,
+              keyOverride: entry.keyOverride,
+            ),
+          )
+          .toList();
+
+      final songsSnapshot = <TeamLiveSongSnapshot>[];
+
+      for (final entry in lineup.entries) {
+        final song = store.songByUid(entry.songUid);
+
+        if (song == null) {
+          continue;
+        }
+
+        songsSnapshot.add(
+          TeamLiveSongSnapshot(
+            uid: song.uid,
+            title: song.title,
+            artist: song.artist,
+            originalKey: song.originalKey,
+            content: song.content,
+          ),
+        );
+      }
+
+      if (songsSnapshot.isEmpty) {
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text('Unable to start Team Live. No songs found.'),
+          ),
+        );
+        return;
+      }
+
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Starting Team Live session...'),
+          duration: Duration(seconds: 1),
+        ),
+      );
+
+      final session = await syncService.createSession(
+        lineupUid: lineup.uid,
+        lineupName: lineup.name,
+        leaderName: 'Leader',
+        currentIndex: 0,
+        liveKey: _initialKeyForLineup(
+          context: context,
+          lineup: lineup,
+        ),
+        viewMode: 'lyricsAndChords',
+        fontSize: settings.fontSize,
+        focusLiveMode: true,
+        entriesSnapshot: entriesSnapshot,
+        songsSnapshot: songsSnapshot,
+      );
+
+      if (!context.mounted) return;
+
+      navigator.push(
+        MaterialPageRoute(
+          builder: (_) => LiveLineupPlayerScreen(
+            lineup: lineup,
+            teamLiveSessionCode: session.sessionCode,
+            isTeamLiveLeader: true,
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!context.mounted) return;
+
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Unable to start Team Live: $error'),
+        ),
+      );
+    }
   }
 
   Future<void> _confirmDelete(
@@ -72,81 +200,132 @@ class LineupsScreen extends StatelessWidget {
     final store = context.watch<AppStore>();
 
     return Scaffold(
-      body: store.lineups.isEmpty
-          ? const Center(
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: Card(
               child: Padding(
-                padding: EdgeInsets.all(32),
-                child: Text(
-                  'Create a praise-and-worship lineup, arrange the songs in order, and assign each song leader and live key.',
-                  textAlign: TextAlign.center,
+                padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.groups_2_outlined,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Text(
+                        'Team Live Sync',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const TeamLiveJoinScreen(),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.login),
+                      label: const Text('Join'),
+                    ),
+                  ],
                 ),
               ),
-            )
-          : ListView.separated(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
-              itemCount: store.lineups.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
-              itemBuilder: (context, index) {
-                final lineup = store.lineups[index];
+            ),
+          ),
+          Expanded(
+            child: store.lineups.isEmpty
+                ? const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(32),
+                      child: Text(
+                        'Create a praise-and-worship lineup, arrange the songs in order, and assign each song leader and live key.',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 96),
+                    itemCount: store.lineups.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (context, index) {
+                      final lineup = store.lineups[index];
 
-                return Card(
-                  child: ListTile(
-                    contentPadding: const EdgeInsets.all(16),
-                    leading: const CircleAvatar(
-                      child: Icon(Icons.church),
-                    ),
-                    title: Text(
-                      lineup.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    subtitle: Text(
-                      '${DateFormat.yMMMd().format(lineup.serviceDate)} • '
-                      '${lineup.entries.length} '
-                      'song${lineup.entries.length == 1 ? '' : 's'}',
-                    ),
-                    trailing: PopupMenuButton<String>(
-                      onSelected: (value) async {
-                        if (value == 'live') {
-                          _openLiveLineup(context, lineup);
-                        }
+                      return Card(
+                        child: ListTile(
+                          contentPadding: const EdgeInsets.all(16),
+                          leading: const CircleAvatar(
+                            child: Icon(Icons.church),
+                          ),
+                          title: Text(
+                            lineup.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            '${DateFormat.yMMMd().format(lineup.serviceDate)} • '
+                            '${lineup.entries.length} '
+                            'song${lineup.entries.length == 1 ? '' : 's'}',
+                          ),
+                          trailing: PopupMenuButton<String>(
+                            onSelected: (value) async {
+                              if (value == 'live') {
+                                _openLiveLineup(context, lineup);
+                              }
 
-                        if (value == 'edit') {
-                          await Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => LineupEditorScreen(
-                                lineup: lineup,
+                              if (value == 'team_live') {
+                                await _startTeamLive(context, lineup);
+                              }
+
+                              if (value == 'edit') {
+                                await Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => LineupEditorScreen(
+                                      lineup: lineup,
+                                    ),
+                                  ),
+                                );
+                              }
+
+                              if (value == 'delete') {
+                                await _confirmDelete(context, lineup);
+                              }
+                            },
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(
+                                value: 'live',
+                                child: Text('Open live mode'),
                               ),
-                            ),
-                          );
-                        }
-
-                        if (value == 'delete') {
-                          await _confirmDelete(context, lineup);
-                        }
-                      },
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(
-                          value: 'live',
-                          child: Text('Open live mode'),
+                              PopupMenuItem(
+                                value: 'team_live',
+                                child: Text('Start Team Live'),
+                              ),
+                              PopupMenuDivider(),
+                              PopupMenuItem(
+                                value: 'edit',
+                                child: Text('Edit lineup'),
+                              ),
+                              PopupMenuItem(
+                                value: 'delete',
+                                child: Text('Delete'),
+                              ),
+                            ],
+                          ),
+                          onTap: () {
+                            _openLiveLineup(context, lineup);
+                          },
                         ),
-                        PopupMenuItem(
-                          value: 'edit',
-                          child: Text('Edit lineup'),
-                        ),
-                        PopupMenuItem(
-                          value: 'delete',
-                          child: Text('Delete'),
-                        ),
-                      ],
-                    ),
-                    onTap: () {
-                      _openLiveLineup(context, lineup);
+                      );
                     },
                   ),
-                );
-              },
-            ),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () {
           Navigator.of(context).push(

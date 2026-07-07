@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "510169947610",
+    "project_id": "worship-app-116f2",
+    "storage_bucket": "worship-app-116f2.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:510169947610:android:4327324ae41b35156a34e3",
+        "android_client_info": {
+          "package_name": "com.example.worship_team_chords"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDuNwwZnGRuwqlOd97tXTNlpJDJJp3jaZI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

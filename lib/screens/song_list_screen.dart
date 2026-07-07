@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../core/app_store.dart';
+import '../core/song_content_normalizer.dart';
 import '../models/song.dart';
 import 'qr_scan_screen.dart';
 import 'song_detail_screen.dart';
@@ -17,6 +18,7 @@ class SongListScreen extends StatefulWidget {
 class _SongListScreenState extends State<SongListScreen> {
   final _searchController = TextEditingController();
   String _query = '';
+  bool _cleaning = false;
 
   @override
   void dispose() {
@@ -24,19 +26,115 @@ class _SongListScreenState extends State<SongListScreen> {
     super.dispose();
   }
 
+  Future<void> _cleanImportedSongs() async {
+    setState(() {
+      _cleaning = true;
+    });
+
+    try {
+      final store = context.read<AppStore>();
+      final songs = List<WorshipSong>.from(store.songs);
+      final now = DateTime.now();
+
+      var cleanedCount = 0;
+
+      for (final song in songs) {
+        final cleanedTitle = SongContentNormalizer.cleanTitle(song.title);
+        final cleanedContent = SongContentNormalizer.normalize(song.content);
+
+        final titleChanged = cleanedTitle != song.title;
+        final contentChanged = cleanedContent != song.content;
+
+        if (!titleChanged && !contentChanged) {
+          continue;
+        }
+
+        await store.saveSong(
+          song.copyWith(
+            title: cleanedTitle,
+            content: cleanedContent,
+            updatedAt: now,
+          ),
+        );
+
+        cleanedCount++;
+      }
+
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            cleanedCount == 0
+                ? 'No imported song cleanup needed.'
+                : 'Cleaned $cleanedCount imported song(s).',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Unable to clean imported songs: $error'),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _cleaning = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _importFromQr() async {
+    final imported = await Navigator.of(context).push<WorshipSong>(
+      MaterialPageRoute(
+        builder: (_) => const QrScanScreen(),
+      ),
+    );
+
+    if (imported == null || !mounted) {
+      return;
+    }
+
+    final cleaned = imported.copyWith(
+      title: SongContentNormalizer.cleanTitle(imported.title),
+      content: SongContentNormalizer.normalize(imported.content),
+      updatedAt: DateTime.now(),
+    );
+
+    await context.read<AppStore>().saveSong(cleaned);
+
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('${cleaned.title} imported.'),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = context.watch<AppStore>();
     final query = _query.trim().toLowerCase();
+
     final songs = store.songs.where((song) {
       if (query.isEmpty) return true;
+
+      final cleanedTitle = SongContentNormalizer.cleanTitle(song.title);
+
       final haystack = [
+        cleanedTitle,
         song.title,
         song.artist,
         song.originalKey,
         song.tags.join(' '),
         song.content,
       ].join(' ').toLowerCase();
+
       return haystack.contains(query);
     }).toList();
 
@@ -58,29 +156,36 @@ class _SongListScreenState extends State<SongListScreen> {
                           tooltip: 'Clear',
                           onPressed: () {
                             _searchController.clear();
-                            setState(() => _query = '');
+
+                            setState(() {
+                              _query = '';
+                            });
                           },
                           icon: const Icon(Icons.close),
                         ),
                     ],
-                    onChanged: (value) => setState(() => _query = value),
+                    onChanged: (value) {
+                      setState(() {
+                        _query = value;
+                      });
+                    },
                   ),
                 ),
                 const SizedBox(width: 8),
                 IconButton.filledTonal(
+                  tooltip: 'Clean imported song titles and sections',
+                  onPressed: _cleaning ? null : _cleanImportedSongs,
+                  icon: _cleaning
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.cleaning_services),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
                   tooltip: 'Scan song QR',
-                  onPressed: () async {
-                    final imported =
-                        await Navigator.of(context).push<WorshipSong>(
-                      MaterialPageRoute(builder: (_) => const QrScanScreen()),
-                    );
-                    if (imported == null || !context.mounted) return;
-                    await context.read<AppStore>().saveSong(imported);
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('${imported.title} imported.')),
-                    );
-                  },
+                  onPressed: _importFromQr,
                   icon: const Icon(Icons.qr_code_scanner),
                 ),
               ],
@@ -95,6 +200,9 @@ class _SongListScreenState extends State<SongListScreen> {
                     separatorBuilder: (_, __) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final song = songs[index];
+                      final displayTitle =
+                          SongContentNormalizer.cleanTitle(song.title);
+
                       return Card(
                         child: ListTile(
                           contentPadding: const EdgeInsets.symmetric(
@@ -105,7 +213,7 @@ class _SongListScreenState extends State<SongListScreen> {
                             child: Text(song.originalKey),
                           ),
                           title: Text(
-                            song.title,
+                            displayTitle,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -120,12 +228,15 @@ class _SongListScreenState extends State<SongListScreen> {
                             overflow: TextOverflow.ellipsis,
                           ),
                           trailing: const Icon(Icons.chevron_right),
-                          onTap: () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) =>
-                                  SongDetailScreen(songUid: song.uid),
-                            ),
-                          ),
+                          onTap: () {
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => SongDetailScreen(
+                                  songUid: song.uid,
+                                ),
+                              ),
+                            );
+                          },
                         ),
                       );
                     },
@@ -134,9 +245,13 @@ class _SongListScreenState extends State<SongListScreen> {
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => const SongEditorScreen()),
-        ),
+        onPressed: () {
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => const SongEditorScreen(),
+            ),
+          );
+        },
         icon: const Icon(Icons.add),
         label: const Text('Add song'),
       ),

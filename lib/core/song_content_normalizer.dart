@@ -8,6 +8,7 @@ class SongContentNormalizer {
     r'pre[\s-]?chorus|'
     r'chorus(?:\s*\d+)?|'
     r'bridge(?:\s*\d+)?|'
+    r'refrain|'
     r'instrumental|'
     r'interlude|'
     r'solo|'
@@ -15,6 +16,24 @@ class SongContentNormalizer {
     r'ending|'
     r'outro'
     r')\s*:?\s*>',
+    caseSensitive: false,
+  );
+
+  static final RegExp _plainSectionLinePattern = RegExp(
+    r'^\s*'
+    r'(intro|'
+    r'verse(?:\s*\d+)?|'
+    r'pre[\s-]?chorus|'
+    r'chorus(?:\s*\d+)?|'
+    r'bridge(?:\s*\d+)?|'
+    r'refrain|'
+    r'instrumental|'
+    r'interlude|'
+    r'solo|'
+    r'tag|'
+    r'ending|'
+    r'outro)'
+    r'\s*:?\s*$',
     caseSensitive: false,
   );
 
@@ -39,10 +58,78 @@ class SongContentNormalizer {
     caseSensitive: false,
   );
 
+  static String cleanTitle(String input) {
+    var title = input
+        .replaceAll('\r\n', ' ')
+        .replaceAll('\r', ' ')
+        .replaceAll('\n', ' ')
+        .trim();
+
+    if (title.isEmpty) {
+      return 'Untitled Song';
+    }
+
+    final isTenThousandReasons = RegExp(
+      r'^\s*10,?000\s+reasons?\b',
+      caseSensitive: false,
+    ).hasMatch(title);
+
+    // Remove import codes like:
+    // 03e>>
+    // 03t>>
+    // 03|
+    // 055 [JVBC]
+    title = title.replaceFirst(
+      RegExp(r'^\s*\d+[a-zA-Z]*\s*(?:>>+|>|\|)+\s*'),
+      '',
+    );
+
+    title = title.replaceFirst(
+      RegExp(r'^\s*\d+\s*\[[^\]]*\]\s*'),
+      '',
+    );
+
+    // Remove title tags like [JVBC], [LYRICS], [CHORDS].
+    title = title.replaceAll(
+      RegExp(r'\s*\[[^\]]*\]\s*'),
+      ' ',
+    );
+
+    // Remove stray arrows from imported titles.
+    title = title.replaceAll(
+      RegExp(r'>+'),
+      ' ',
+    );
+
+    // Remove leading numbering like:
+    // 1. Title
+    // 2 - Title
+    // 03_ Title
+    // 055 Title
+    // But preserve 10000 Reasons / 10,000 Reasons.
+    if (!isTenThousandReasons) {
+      title = title.replaceFirst(
+        RegExp(r'^\s*\d+\s*[\.\-\_\)\|:]+\s*'),
+        '',
+      );
+
+      title = title.replaceFirst(
+        RegExp(r'^\s*\d{1,3}\s+'),
+        '',
+      );
+    }
+
+    title = title.replaceAll(RegExp(r'\s{2,}'), ' ').trim();
+
+    if (title.isEmpty) {
+      return 'Untitled Song';
+    }
+
+    return title;
+  }
+
   static String normalize(String input) {
-    var content = input
-        .replaceAll('\r\n', '\n')
-        .replaceAll('\r', '\n');
+    var content = input.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
 
     // <Verse 1> becomes [Verse 1].
     content = content.replaceAllMapped(
@@ -66,10 +153,7 @@ class SongContentNormalizer {
       },
     );
 
-    final normalizedLines = content
-        .split('\n')
-        .map(_normalizeLine)
-        .toList();
+    final normalizedLines = content.split('\n').map(_normalizeLine).toList();
 
     return normalizedLines
         .join('\n')
@@ -79,6 +163,16 @@ class SongContentNormalizer {
 
   static String _normalizeLine(String originalLine) {
     var line = originalLine.trimRight();
+
+    final plainSectionMatch = _plainSectionLinePattern.firstMatch(line);
+
+    if (plainSectionMatch != null) {
+      final section = _formatSectionName(
+        plainSectionMatch.group(1) ?? '',
+      );
+
+      return '[$section]';
+    }
 
     // Remove markers such as:
     // > G D Em C <>
@@ -151,11 +245,8 @@ class SongContentNormalizer {
           return token;
         }
 
-        final prefix =
-            RegExp(r'^[|:]+').stringMatch(token) ?? '';
-
-        final suffix =
-            RegExp(r'[|:]+$').stringMatch(token) ?? '';
+        final prefix = RegExp(r'^[|:]+').stringMatch(token) ?? '';
+        final suffix = RegExp(r'[|:]+$').stringMatch(token) ?? '';
 
         final start = prefix.length;
         final end = token.length - suffix.length;
@@ -184,11 +275,8 @@ class SongContentNormalizer {
       return token.substring(1, token.length - 1).trim();
     }
 
-    final prefix =
-        RegExp(r'^[|:]+').stringMatch(token) ?? '';
-
-    final suffix =
-        RegExp(r'[|:]+$').stringMatch(token) ?? '';
+    final prefix = RegExp(r'^[|:]+').stringMatch(token) ?? '';
+    final suffix = RegExp(r'[|:]+$').stringMatch(token) ?? '';
 
     final start = prefix.length;
     final end = token.length - suffix.length;
@@ -214,16 +302,13 @@ class SongContentNormalizer {
       return 'Pre-Chorus';
     }
 
-    return normalized
-        .split(RegExp(r'\s+'))
-        .map((word) {
-          if (word.isEmpty) {
-            return word;
-          }
+    return normalized.split(RegExp(r'\s+')).map((word) {
+      if (word.isEmpty) {
+        return word;
+      }
 
-          return '${word[0].toUpperCase()}'
-              '${word.substring(1).toLowerCase()}';
-        })
-        .join(' ');
+      return '${word[0].toUpperCase()}'
+          '${word.substring(1).toLowerCase()}';
+    }).join(' ');
   }
 }
