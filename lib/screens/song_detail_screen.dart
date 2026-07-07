@@ -323,7 +323,11 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         );
 
         final updatedSong = song.copyWith(
-          content: SongContentNormalizer.normalize(updatedContent),
+          content: SongContentNormalizer.normalize(
+            updatedContent,
+            songTitle: song.title,
+            artist: song.artist,
+          ),
           updatedAt: DateTime.now(),
         );
 
@@ -425,7 +429,12 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     final targetKey = _targetKey ?? widget.initialKey ?? song.originalKey;
     final fontSize = _fontSizeFrom(settings);
 
-    final normalizedContent = SongContentNormalizer.normalize(song.content);
+    final normalizedContent = SongContentNormalizer.normalize(
+      song.content,
+      songTitle: song.title,
+      artist: song.artist,
+    );
+
     final savedYoutubeUrl = _extractYoutubeUrl(normalizedContent);
     final lyricsOnlyContent = _removeYoutubeUrlLine(normalizedContent);
 
@@ -454,28 +463,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
           ? null
           : AppBar(
               titleSpacing: 0,
-              title: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    displayTitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  Text(
-                    song.artist.isEmpty
-                        ? 'Key $targetKey'
-                        : '${song.artist} • Key $targetKey',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.labelSmall,
-                  ),
-                ],
-              ),
+              title: const SizedBox.shrink(),
               actions: _buildTopActions(
                 context: context,
                 song: song,

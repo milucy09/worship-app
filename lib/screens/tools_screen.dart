@@ -1,9 +1,6 @@
-import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:just_audio/just_audio.dart';
 import 'package:provider/provider.dart';
 
 import '../core/app_store.dart';
@@ -12,6 +9,7 @@ import '../core/premium_controller.dart';
 import '../core/tuner_controller.dart';
 import '../models/song.dart';
 import '../widgets/premium_gate.dart';
+import 'chord_timeline_player_screen.dart';
 import 'singer_key_finder_screen.dart';
 
 class ToolsScreen extends StatefulWidget {
@@ -21,54 +19,51 @@ class ToolsScreen extends StatefulWidget {
   State<ToolsScreen> createState() => _ToolsScreenState();
 }
 
-class _ToolsScreenState extends State<ToolsScreen>
-    with SingleTickerProviderStateMixin {
-  late final TabController _tabController;
+class _ToolsScreenState extends State<ToolsScreen> {
   int _selectedIndex = 0;
 
-  @override
-  void initState() {
-    super.initState();
-
-    _tabController = TabController(
-      length: 5,
-      vsync: this,
-    );
-
-    _tabController.addListener(_handleTabChange);
-  }
-
-  @override
-  void dispose() {
-    _tabController.removeListener(_handleTabChange);
-    _tabController.dispose();
-    super.dispose();
-  }
-
-  void _handleTabChange() {
-    if (_selectedIndex == _tabController.index) {
-      return;
-    }
-
-    setState(() {
-      _selectedIndex = _tabController.index;
-    });
-  }
+  static const List<_ToolTabData> _tabs = [
+    _ToolTabData(icon: Icons.graphic_eq, label: 'Tuner'),
+    _ToolTabData(icon: Icons.timer, label: 'Metro'),
+    _ToolTabData(icon: Icons.piano, label: 'Accomp'),
+    _ToolTabData(icon: Icons.record_voice_over, label: 'Singer'),
+    _ToolTabData(icon: Icons.timeline, label: 'Timeline'),
+  ];
 
   @override
   Widget build(BuildContext context) {
     return Column(
       children: [
-        TabBar(
-          controller: _tabController,
-          isScrollable: true,
-          tabs: const [
-            Tab(icon: Icon(Icons.graphic_eq), text: 'Tuner'),
-            Tab(icon: Icon(Icons.timer), text: 'Metronome'),
-            Tab(icon: Icon(Icons.piano), text: 'Accompany'),
-            Tab(icon: Icon(Icons.record_voice_over), text: 'Singer Key'),
-            Tab(icon: Icon(Icons.timeline), text: 'Timeline'),
-          ],
+        Material(
+          color: Theme.of(context).colorScheme.surface,
+          elevation: 1,
+          child: SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(6, 6, 6, 6),
+              child: Row(
+                children: List.generate(_tabs.length, (index) {
+                  final tab = _tabs[index];
+
+                  return Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      child: _ToolTabButton(
+                        icon: tab.icon,
+                        label: tab.label,
+                        selected: _selectedIndex == index,
+                        onTap: () {
+                          setState(() {
+                            _selectedIndex = index;
+                          });
+                        },
+                      ),
+                    ),
+                  );
+                }),
+              ),
+            ),
+          ),
         ),
         Expanded(
           child: KeyedSubtree(
@@ -86,10 +81,13 @@ class _ToolsScreenState extends State<ToolsScreen>
     switch (_selectedIndex) {
       case 0:
         return const _TunerPanel();
+
       case 1:
         return const _MetronomePanel();
+
       case 2:
         return const _AccompanimentPanel();
+
       case 3:
         if (!premium.premiumUnlocked) {
           return const _LockedToolPanel(
@@ -101,20 +99,99 @@ class _ToolsScreenState extends State<ToolsScreen>
         }
 
         return const _SingerKeyFinderToolPanel();
+
       case 4:
         if (!premium.premiumUnlocked) {
           return const _LockedToolPanel(
             feature: PremiumFeature.timeline,
-            title: 'Timeline / Audio Tools',
+            title: 'Chord Timeline Player',
             message:
-                'Use attached audio files with timeline practice tools and future chord detection.',
+                'Use attached MP3/audio files, add chord markers, use A-B loop, and show guitar chord diagrams while practicing.',
           );
         }
 
         return const _TimelineToolPanel();
+
       default:
         return const _TunerPanel();
     }
+  }
+}
+
+class _ToolTabData {
+  const _ToolTabData({
+    required this.icon,
+    required this.label,
+  });
+
+  final IconData icon;
+  final String label;
+}
+
+class _ToolTabButton extends StatelessWidget {
+  const _ToolTabButton({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        height: 54,
+        padding: const EdgeInsets.symmetric(
+          horizontal: 2,
+          vertical: 6,
+        ),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: selected
+              ? colorScheme.primaryContainer
+              : colorScheme.surfaceContainerHighest,
+          border: Border.all(
+            color: selected ? colorScheme.primary : colorScheme.outlineVariant,
+          ),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 18,
+              color:
+                  selected ? colorScheme.primary : colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 2),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                label,
+                maxLines: 1,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: selected ? FontWeight.w900 : FontWeight.w700,
+                  color: selected
+                      ? colorScheme.onPrimaryContainer
+                      : colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -139,6 +216,7 @@ class _SearchTextField extends StatelessWidget {
       controller: controller,
       onChanged: onChanged,
       decoration: InputDecoration(
+        isDense: true,
         hintText: hintText,
         prefixIcon: const Icon(Icons.search),
         suffixIcon: query.isEmpty
@@ -149,94 +227,7 @@ class _SearchTextField extends StatelessWidget {
                 icon: const Icon(Icons.close),
               ),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(18),
-        ),
-      ),
-    );
-  }
-}
-
-class _NumberStepper extends StatelessWidget {
-  const _NumberStepper({
-    required this.label,
-    required this.value,
-    required this.min,
-    required this.max,
-    required this.onChanged,
-    this.suffix = '',
-    this.smallStep = 1,
-    this.bigStep = 10,
-  });
-
-  final String label;
-  final int value;
-  final int min;
-  final int max;
-  final String suffix;
-  final int smallStep;
-  final int bigStep;
-  final ValueChanged<int> onChanged;
-
-  void _changeBy(int delta) {
-    final next = (value + delta).clamp(min, max).toInt();
-
-    if (next != value) {
-      onChanged(next);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 18, 16, 18),
-        child: Column(
-          children: [
-            Text(
-              label,
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 10),
-            Text(
-              '$value',
-              style: Theme.of(context).textTheme.displayMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
-                  ),
-            ),
-            if (suffix.isNotEmpty)
-              Text(
-                suffix,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-            const SizedBox(height: 16),
-            Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                FilledButton.tonalIcon(
-                  onPressed: value <= min ? null : () => _changeBy(-bigStep),
-                  icon: const Icon(Icons.keyboard_double_arrow_left),
-                  label: Text('-$bigStep'),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: value <= min ? null : () => _changeBy(-smallStep),
-                  icon: const Icon(Icons.remove),
-                  label: Text('-$smallStep'),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: value >= max ? null : () => _changeBy(smallStep),
-                  icon: const Icon(Icons.add),
-                  label: Text('+$smallStep'),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: value >= max ? null : () => _changeBy(bigStep),
-                  icon: const Icon(Icons.keyboard_double_arrow_right),
-                  label: Text('+$bigStep'),
-                ),
-              ],
-            ),
-          ],
+          borderRadius: BorderRadius.circular(16),
         ),
       ),
     );
@@ -256,19 +247,26 @@ class _LockedToolPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-      children: [
-        Text(
-          title,
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const SizedBox(height: 12),
-        PremiumLockedCard(
-          feature: feature,
-          message: message,
-        ),
-      ],
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                  fontWeight: FontWeight.w900,
+                ),
+          ),
+          const SizedBox(height: 10),
+          PremiumLockedCard(
+            feature: feature,
+            message: message,
+          ),
+        ],
+      ),
     );
   }
 }
@@ -315,113 +313,133 @@ class _SingerKeyFinderToolPanelState extends State<_SingerKeyFinderToolPanel> {
             ),
       );
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-      children: [
-        Text(
-          'Singer Key Finder',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const SizedBox(height: 6),
-        const Text(
-          'Choose a song, enter the singer range and song melody range, then the app will suggest the safest key for the singer.',
-        ),
-        const SizedBox(height: 12),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'How Suggest Best Key works',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  'It compares the singer comfortable range against the song melody range in every possible key. The best key is the one where the melody fits safely inside the singer range.',
-                ),
-                const SizedBox(height: 10),
-                const Text(
-                  'Audio analyzer is not connected yet. For now, this works by manually entering notes like A3, C#4, Bb4, or D5.',
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 16),
-        _SearchTextField(
-          controller: _search,
-          hintText: 'Search song',
-          query: _query,
-          onChanged: (value) {
-            setState(() {
-              _query = value;
-            });
-          },
-          onClear: () {
-            _search.clear();
-            setState(() {
-              _query = '';
-            });
-          },
-        ),
-        const SizedBox(height: 16),
-        Text(
-          'Choose song',
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        if (store.songs.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16),
-              child: Text(
-                'No songs yet. Add songs first before using Singer Key Finder.',
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.record_voice_over,
+                color: Theme.of(context).colorScheme.primary,
               ),
-            ),
-          )
-        else if (songs.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16),
-              child: Text('No matching songs found.'),
-            ),
-          )
-        else
-          ...songs.map(
-            (song) => Card(
-              child: ListTile(
-                leading: CircleAvatar(
-                  child: Text(song.originalKey),
-                ),
-                title: Text(
-                  song.title,
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Singer Key Finder',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: Text(
-                  song.artist.isEmpty
-                      ? 'Original key: ${song.originalKey}'
-                      : '${song.artist} • Key: ${song.originalKey}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => SingerKeyFinderScreen(
-                        song: song,
-                        currentKey: song.originalKey,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
                       ),
-                    ),
-                  );
-                },
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Text(
+                'Choose a song, enter singer range, then the app suggests the safest key.',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall,
               ),
             ),
           ),
-      ],
+          const SizedBox(height: 8),
+          _SearchTextField(
+            controller: _search,
+            hintText: 'Search song',
+            query: _query,
+            onChanged: (value) {
+              setState(() {
+                _query = value;
+              });
+            },
+            onClear: () {
+              _search.clear();
+              setState(() {
+                _query = '';
+              });
+            },
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Text(
+                'Choose song',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const Spacer(),
+              Text(
+                '${songs.length}',
+                style: Theme.of(context).textTheme.labelMedium,
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Expanded(
+            child: store.songs.isEmpty
+                ? const _CompactInfoCard(
+                    icon: Icons.music_note,
+                    message:
+                        'No songs yet. Add songs first before using Singer Key Finder.',
+                  )
+                : songs.isEmpty
+                    ? const _CompactInfoCard(
+                        icon: Icons.search_off,
+                        message: 'No matching songs found.',
+                      )
+                    : ListView.separated(
+                        padding: EdgeInsets.zero,
+                        itemCount: songs.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 6),
+                        itemBuilder: (context, index) {
+                          final song = songs[index];
+
+                          return Card(
+                            child: ListTile(
+                              dense: true,
+                              visualDensity: VisualDensity.compact,
+                              leading: CircleAvatar(
+                                radius: 18,
+                                child: Text(
+                                  song.originalKey,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                              title: Text(
+                                song.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                song.artist.isEmpty
+                                    ? 'Original key: ${song.originalKey}'
+                                    : '${song.artist} • Key: ${song.originalKey}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: const Icon(Icons.chevron_right),
+                              onTap: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => SingerKeyFinderScreen(
+                                      song: song,
+                                      currentKey: song.originalKey,
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          );
+                        },
+                      ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -434,132 +452,155 @@ class _TunerPanel extends StatelessWidget {
     final tuner = context.watch<TunerController>();
     final cents = tuner.cents;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-      children: [
-        Text(
-          'Guitar & Bass Tuner',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          'Optimized for open guitar and bass strings. Pluck one string at a time and mute the others.',
-        ),
-        const SizedBox(height: 16),
-        SegmentedButton<TunerInstrument>(
-          showSelectedIcon: true,
-          segments: const [
-            ButtonSegment(
-              value: TunerInstrument.guitar,
-              icon: Icon(Icons.music_note),
-              label: Text('Guitar'),
-            ),
-            ButtonSegment(
-              value: TunerInstrument.bass4,
-              label: Text('Bass 4'),
-            ),
-            ButtonSegment(
-              value: TunerInstrument.bass5,
-              label: Text('Bass 5'),
-            ),
-          ],
-          selected: {tuner.instrument},
-          onSelectionChanged: (value) => tuner.setInstrument(value.first),
-        ),
-        const SizedBox(height: 12),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('Automatically detect the string'),
-          subtitle: const Text(
-            'Turn off to select a specific string manually.',
-          ),
-          value: tuner.autoString,
-          onChanged: tuner.setAutoString,
-        ),
-        if (!tuner.autoString)
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+    final statusText = tuner.error ??
+        (tuner.running
+            ? 'Listening... pluck one open string near the phone mic.'
+            : 'Tap Start, then pluck one open guitar/bass string.');
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      child: Column(
+        children: [
+          Row(
             children: [
-              for (var i = 0; i < tuner.currentTargets.length; i++)
-                ChoiceChip(
-                  label: Text(tuner.currentTargets[i].label),
-                  selected: tuner.manualStringIndex == i,
-                  onSelected: (_) => tuner.setManualStringIndex(i),
+              Icon(
+                Icons.graphic_eq,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Guitar & Bass Tuner',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
+                      ),
                 ),
+              ),
             ],
           ),
-        const SizedBox(height: 24),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
+          const SizedBox(height: 8),
+          SegmentedButton<TunerInstrument>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(
+                value: TunerInstrument.guitar,
+                icon: Icon(Icons.music_note, size: 18),
+                label: Text('Gtr'),
+              ),
+              ButtonSegment(
+                value: TunerInstrument.bass4,
+                label: Text('Bass 4'),
+              ),
+              ButtonSegment(
+                value: TunerInstrument.bass5,
+                label: Text('Bass 5'),
+              ),
+            ],
+            selected: {tuner.instrument},
+            onSelectionChanged: (value) => tuner.setInstrument(value.first),
+          ),
+          SwitchListTile(
+            dense: true,
+            visualDensity: VisualDensity.compact,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Auto detect string'),
+            value: tuner.autoString,
+            onChanged: tuner.setAutoString,
+          ),
+          if (!tuner.autoString)
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 6,
+              runSpacing: 4,
               children: [
-                Text(
-                  tuner.detectedString,
-                  style: Theme.of(context).textTheme.displayLarge?.copyWith(
-                        fontWeight: FontWeight.w800,
-                      ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  tuner.frequency == null
-                      ? 'Pluck a string'
-                      : '${tuner.frequency!.toStringAsFixed(2)} Hz',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 22),
-                SizedBox(
-                  height: 130,
-                  child: CustomPaint(
-                    painter: _TunerGaugePainter(
-                      cents: cents,
-                      colorScheme: Theme.of(context).colorScheme,
-                    ),
-                    child: const SizedBox.expand(),
+                for (var i = 0; i < tuner.currentTargets.length; i++)
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(tuner.currentTargets[i].label),
+                    selected: tuner.manualStringIndex == i,
+                    onSelected: (_) => tuner.setManualStringIndex(i),
                   ),
-                ),
-                Text(
-                  cents == null
-                      ? '—'
-                      : cents.abs() <= 3
-                          ? 'IN TUNE'
-                          : cents < 0
-                              ? '${cents.abs().toStringAsFixed(0)} cents flat'
-                              : '${cents.toStringAsFixed(0)} cents sharp',
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: cents != null && cents.abs() <= 3
-                            ? Colors.green
-                            : null,
-                      ),
-                ),
               ],
             ),
+          const SizedBox(height: 6),
+          Expanded(
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  children: [
+                    Text(
+                      tuner.detectedString,
+                      maxLines: 1,
+                      style:
+                          Theme.of(context).textTheme.displayMedium?.copyWith(
+                                fontWeight: FontWeight.w900,
+                              ),
+                    ),
+                    Text(
+                      tuner.frequency == null
+                          ? 'Pluck a string'
+                          : '${tuner.frequency!.toStringAsFixed(2)} Hz',
+                      maxLines: 1,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Expanded(
+                      child: CustomPaint(
+                        painter: _TunerGaugePainter(
+                          cents: cents,
+                          colorScheme: Theme.of(context).colorScheme,
+                        ),
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                    Text(
+                      cents == null
+                          ? '—'
+                          : cents.abs() <= 3
+                              ? 'IN TUNE'
+                              : cents < 0
+                                  ? '${cents.abs().toStringAsFixed(0)} cents flat'
+                                  : '${cents.toStringAsFixed(0)} cents sharp',
+                      maxLines: 1,
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            color: cents != null && cents.abs() <= 3
+                                ? Colors.green
+                                : null,
+                          ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      statusText,
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: tuner.error == null
+                            ? null
+                            : Theme.of(context).colorScheme.error,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
-        ),
-        if (tuner.error != null) ...[
-          const SizedBox(height: 12),
-          Card(
-            color: Theme.of(context).colorScheme.errorContainer,
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Text(tuner.error!),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: tuner.running ? tuner.stop : tuner.start,
+              icon: Icon(tuner.running ? Icons.stop : Icons.play_arrow),
+              label: Text(tuner.running ? 'Stop tuner' : 'Start tuner'),
             ),
           ),
         ],
-        const SizedBox(height: 16),
-        FilledButton.icon(
-          onPressed: tuner.running ? tuner.stop : tuner.start,
-          icon: Icon(tuner.running ? Icons.stop : Icons.play_arrow),
-          label: Text(tuner.running ? 'Stop tuner' : 'Start guitar/bass tuner'),
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          'The phone needs an audio input to hear the instrument. Use the built-in input or connect your guitar/bass through a compatible USB or Lightning audio interface for cleaner detection.',
-          textAlign: TextAlign.center,
-        ),
-      ],
+      ),
     );
   }
 }
@@ -577,16 +618,19 @@ class _TunerGaugePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final center = Offset(size.width / 2, size.height * 0.9);
     final radius = math.min(size.width * 0.42, size.height * 0.82);
+
     final tickPaint = Paint()
       ..color = colorScheme.outline
       ..strokeWidth = 2;
 
     for (var i = -5; i <= 5; i++) {
       final angle = -math.pi / 2 + i * (math.pi / 12);
+
       final inner = Offset(
         center.dx + math.cos(angle) * (radius - (i == 0 ? 18 : 10)),
         center.dy + math.sin(angle) * (radius - (i == 0 ? 18 : 10)),
       );
+
       final outer = Offset(
         center.dx + math.cos(angle) * radius,
         center.dy + math.sin(angle) * radius,
@@ -597,6 +641,7 @@ class _TunerGaugePainter extends CustomPainter {
 
     final value = (cents ?? 0).clamp(-50.0, 50.0);
     final angle = -math.pi / 2 + (value / 50) * (math.pi / 4);
+
     final needlePaint = Paint()
       ..color = cents != null && cents!.abs() <= 3
           ? Colors.green
@@ -626,70 +671,145 @@ class _MetronomePanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final metronome = context.watch<MetronomeController>();
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-      children: [
-        Text(
-          'Metronome',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const SizedBox(height: 16),
-        _NumberStepper(
-          label: 'Tempo',
-          value: metronome.bpm,
-          min: 30,
-          max: 240,
-          suffix: 'BPM',
-          smallStep: 1,
-          bigStep: 10,
-          onChanged: metronome.setBpm,
-        ),
-        const SizedBox(height: 16),
-        Text(
-          'Beats per bar',
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final value in const [2, 3, 4, 5, 6, 7, 8, 9, 10, 12])
-              ChoiceChip(
-                label: Text('$value'),
-                selected: metronome.beatsPerBar == value,
-                onSelected: (_) {
-                  metronome.setBeatsPerBar(value);
-                },
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.timer,
+                color: Theme.of(context).colorScheme.primary,
               ),
-          ],
-        ),
-        const SizedBox(height: 24),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            for (var i = 0; i < metronome.beatsPerBar; i++)
-              AnimatedContainer(
-                duration: const Duration(milliseconds: 80),
-                margin: const EdgeInsets.all(4),
-                width: i == 0 ? 28 : 20,
-                height: i == 0 ? 28 : 20,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: metronome.running && metronome.beat == i
-                      ? Theme.of(context).colorScheme.primary
-                      : Theme.of(context).colorScheme.surfaceContainerHighest,
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Metronome',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
+                      ),
                 ),
               ),
-          ],
-        ),
-        const SizedBox(height: 24),
-        FilledButton.icon(
-          onPressed: metronome.running ? metronome.stop : metronome.start,
-          icon: Icon(metronome.running ? Icons.stop : Icons.play_arrow),
-          label: Text(metronome.running ? 'Stop' : 'Start metronome'),
-        ),
-      ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                children: [
+                  const Text('TEMPO'),
+                  Text(
+                    '${metronome.bpm}',
+                    style: Theme.of(context).textTheme.displayLarge?.copyWith(
+                          fontWeight: FontWeight.w900,
+                        ),
+                  ),
+                  const Text('BPM'),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.tonal(
+                          onPressed: metronome.bpm <= 30
+                              ? null
+                              : () => metronome.setBpm(metronome.bpm - 10),
+                          child: const Text('-10'),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: FilledButton.tonal(
+                          onPressed: metronome.bpm <= 30
+                              ? null
+                              : () => metronome.setBpm(metronome.bpm - 1),
+                          child: const Text('-1'),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: FilledButton.tonal(
+                          onPressed: metronome.bpm >= 240
+                              ? null
+                              : () => metronome.setBpm(metronome.bpm + 1),
+                          child: const Text('+1'),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: FilledButton.tonal(
+                          onPressed: metronome.bpm >= 240
+                              ? null
+                              : () => metronome.setBpm(metronome.bpm + 10),
+                          child: const Text('+10'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Beats per bar',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final value in const [2, 3, 4, 5, 6, 7, 8, 9, 10, 12])
+                ChoiceChip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text('$value'),
+                  selected: metronome.beatsPerBar == value,
+                  onSelected: (_) {
+                    metronome.setBeatsPerBar(value);
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: Center(
+              child: Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (var i = 0; i < metronome.beatsPerBar; i++)
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 80),
+                      width: i == 0 ? 34 : 26,
+                      height: i == 0 ? 34 : 26,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: metronome.running && metronome.beat == i
+                            ? Theme.of(context).colorScheme.primary
+                            : Theme.of(context)
+                                .colorScheme
+                                .surfaceContainerHighest,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: metronome.running ? metronome.stop : metronome.start,
+              icon: Icon(metronome.running ? Icons.stop : Icons.play_arrow),
+              label: Text(metronome.running ? 'Stop' : 'Start metronome'),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -721,109 +841,164 @@ class _AccompanimentPanelState extends State<_AccompanimentPanel> {
         : accompaniment.progression[
             accompaniment.currentBar % accompaniment.progression.length];
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-      children: [
-        Text(
-          'Practice Accompaniment',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          'A simple offline practice band. Enter one chord per bar, then choose keyboard or guitar with an optional drum groove.',
-        ),
-        const SizedBox(height: 16),
-        TextField(
-          controller: _progression,
-          enabled: !accompaniment.running,
-          decoration: const InputDecoration(
-            labelText: 'Chord progression',
-            hintText: 'G D Em C',
-            helperText: 'Separate chords with spaces, commas, or bars.',
-            border: OutlineInputBorder(),
-          ),
-          onChanged: accompaniment.setProgressionFromText,
-        ),
-        const SizedBox(height: 12),
-        SegmentedButton<AccompanimentInstrument>(
-          showSelectedIcon: true,
-          segments: const [
-            ButtonSegment(
-              value: AccompanimentInstrument.keyboard,
-              icon: Icon(Icons.piano),
-              label: Text('Keyboard'),
-            ),
-            ButtonSegment(
-              value: AccompanimentInstrument.guitar,
-              icon: Icon(Icons.music_note),
-              label: Text('Guitar'),
-            ),
-          ],
-          selected: {accompaniment.instrument},
-          onSelectionChanged: accompaniment.running
-              ? null
-              : (value) => accompaniment.setInstrument(value.first),
-        ),
-        const SizedBox(height: 12),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('Drum beat'),
-          value: accompaniment.drumsEnabled,
-          onChanged: accompaniment.setDrumsEnabled,
-        ),
-        const SizedBox(height: 12),
-        _NumberStepper(
-          label: 'Tempo',
-          value: accompaniment.bpm,
-          min: 40,
-          max: 180,
-          suffix: 'BPM',
-          smallStep: 1,
-          bigStep: 10,
-          onChanged: accompaniment.setBpm,
-        ),
-        const SizedBox(height: 18),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              children: [
-                const Text('CURRENT CHORD'),
-                const SizedBox(height: 8),
-                Text(
-                  currentChord,
-                  style: Theme.of(context).textTheme.displayMedium?.copyWith(
-                        fontWeight: FontWeight.bold,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.piano,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Practice Accompaniment',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
                       ),
                 ),
-                Text(
-                  'Bar ${accompaniment.currentBar + 1} • Beat ${accompaniment.currentBeat + 1}',
-                ),
-              ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _progression,
+            enabled: !accompaniment.running,
+            decoration: const InputDecoration(
+              isDense: true,
+              labelText: 'Chord progression',
+              hintText: 'G D Em C',
+              helperText: 'Separate chords with spaces, commas, or bars.',
+              border: OutlineInputBorder(),
+            ),
+            onChanged: accompaniment.setProgressionFromText,
+          ),
+          const SizedBox(height: 8),
+          SegmentedButton<AccompanimentInstrument>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(
+                value: AccompanimentInstrument.keyboard,
+                icon: Icon(Icons.piano, size: 18),
+                label: Text('Keys'),
+              ),
+              ButtonSegment(
+                value: AccompanimentInstrument.guitar,
+                icon: Icon(Icons.music_note, size: 18),
+                label: Text('Guitar'),
+              ),
+            ],
+            selected: {accompaniment.instrument},
+            onSelectionChanged: accompaniment.running
+                ? null
+                : (value) => accompaniment.setInstrument(value.first),
+          ),
+          SwitchListTile(
+            dense: true,
+            visualDensity: VisualDensity.compact,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Drum beat'),
+            value: accompaniment.drumsEnabled,
+            onChanged: accompaniment.setDrumsEnabled,
+          ),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Row(
+                children: [
+                  const Text(
+                    'Tempo',
+                    style: TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton.filledTonal(
+                    onPressed: accompaniment.bpm <= 40
+                        ? null
+                        : () => accompaniment.setBpm(accompaniment.bpm - 10),
+                    icon: const Icon(Icons.keyboard_double_arrow_left),
+                  ),
+                  IconButton.filledTonal(
+                    onPressed: accompaniment.bpm <= 40
+                        ? null
+                        : () => accompaniment.setBpm(accompaniment.bpm - 1),
+                    icon: const Icon(Icons.remove),
+                  ),
+                  Expanded(
+                    child: Text(
+                      '${accompaniment.bpm} BPM',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w900,
+                          ),
+                    ),
+                  ),
+                  IconButton.filledTonal(
+                    onPressed: accompaniment.bpm >= 180
+                        ? null
+                        : () => accompaniment.setBpm(accompaniment.bpm + 1),
+                    icon: const Icon(Icons.add),
+                  ),
+                  IconButton.filledTonal(
+                    onPressed: accompaniment.bpm >= 180
+                        ? null
+                        : () => accompaniment.setBpm(accompaniment.bpm + 10),
+                    icon: const Icon(Icons.keyboard_double_arrow_right),
+                  ),
+                ],
+              ),
             ),
           ),
-        ),
-        const SizedBox(height: 18),
-        FilledButton.icon(
-          onPressed: accompaniment.running
-              ? accompaniment.stop
-              : () {
-                  accompaniment.setProgressionFromText(_progression.text);
-                  accompaniment.start();
-                },
-          icon: Icon(accompaniment.running ? Icons.stop : Icons.play_arrow),
-          label: Text(
-            accompaniment.running
-                ? 'Stop accompaniment'
-                : 'Start accompaniment',
+          const SizedBox(height: 8),
+          Expanded(
+            child: Card(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('CURRENT CHORD'),
+                      const SizedBox(height: 8),
+                      Text(
+                        currentChord,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style:
+                            Theme.of(context).textTheme.displayMedium?.copyWith(
+                                  fontWeight: FontWeight.w900,
+                                ),
+                      ),
+                      Text(
+                        'Bar ${accompaniment.currentBar + 1} • Beat ${accompaniment.currentBeat + 1}',
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          'The built-in guitar and keyboard parts are lightweight practice sounds, not studio-quality backing tracks. Replace the bundled samples later for production release.',
-          textAlign: TextAlign.center,
-        ),
-      ],
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: accompaniment.running
+                  ? accompaniment.stop
+                  : () {
+                      accompaniment.setProgressionFromText(_progression.text);
+                      accompaniment.start();
+                    },
+              icon: Icon(accompaniment.running ? Icons.stop : Icons.play_arrow),
+              label: Text(
+                accompaniment.running ? 'Stop accompaniment' : 'Start',
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -836,140 +1011,14 @@ class _TimelineToolPanel extends StatefulWidget {
 }
 
 class _TimelineToolPanelState extends State<_TimelineToolPanel> {
-  final AudioPlayer _player = AudioPlayer();
   final TextEditingController _search = TextEditingController();
 
-  StreamSubscription<Duration>? _positionSub;
-  StreamSubscription<Duration?>? _durationSub;
-  StreamSubscription<PlayerState>? _stateSub;
-
-  WorshipSong? _selectedSong;
-
-  Duration _position = Duration.zero;
-  Duration _duration = Duration.zero;
-
   String _query = '';
-  String? _loadedPath;
-  String? _error;
-
-  bool _playing = false;
-
-  @override
-  void initState() {
-    super.initState();
-
-    _positionSub = _player.positionStream.listen((position) {
-      if (!mounted) return;
-
-      setState(() {
-        _position = position;
-      });
-    });
-
-    _durationSub = _player.durationStream.listen((duration) {
-      if (!mounted) return;
-
-      setState(() {
-        _duration = duration ?? Duration.zero;
-      });
-    });
-
-    _stateSub = _player.playerStateStream.listen((state) {
-      if (!mounted) return;
-
-      setState(() {
-        _playing = state.playing;
-      });
-    });
-  }
 
   @override
   void dispose() {
-    _positionSub?.cancel();
-    _durationSub?.cancel();
-    _stateSub?.cancel();
-    _player.dispose();
     _search.dispose();
     super.dispose();
-  }
-
-  Future<void> _loadSong(WorshipSong song) async {
-    final path = song.audioPath;
-
-    setState(() {
-      _selectedSong = song;
-      _error = null;
-      _loadedPath = null;
-      _position = Duration.zero;
-      _duration = Duration.zero;
-      _playing = false;
-    });
-
-    await _player.stop();
-
-    if (!mounted) return;
-
-    if (path == null || path.isEmpty) {
-      setState(() {
-        _error = 'This song has no attached audio.';
-      });
-      return;
-    }
-
-    try {
-      final file = File(path);
-
-      if (!await file.exists()) {
-        throw StateError('Attached audio file was not found.');
-      }
-
-      await _player.setFilePath(path);
-
-      if (!mounted) return;
-
-      setState(() {
-        _loadedPath = path;
-      });
-    } catch (error) {
-      if (!mounted) return;
-
-      setState(() {
-        _loadedPath = null;
-        _error = error.toString();
-      });
-    }
-  }
-
-  Future<void> _togglePlay() async {
-    if (_selectedSong == null || _loadedPath == null || _error != null) {
-      return;
-    }
-
-    if (_playing) {
-      await _player.pause();
-      return;
-    }
-
-    if (_player.processingState == ProcessingState.completed) {
-      await _player.seek(Duration.zero);
-    }
-
-    await _player.play();
-  }
-
-  Future<void> _seekBy(Duration offset) async {
-    if (_duration.inMilliseconds <= 0) {
-      return;
-    }
-
-    final targetMs = (_position + offset).inMilliseconds.clamp(
-          0,
-          _duration.inMilliseconds,
-        );
-
-    await _player.seek(
-      Duration(milliseconds: targetMs.toInt()),
-    );
   }
 
   @override
@@ -1001,176 +1050,160 @@ class _TimelineToolPanelState extends State<_TimelineToolPanel> {
             ),
       );
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-      children: [
-        Text(
-          'Chord Timeline',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const SizedBox(height: 6),
-        const Text(
-          'Choose a song with attached audio. This tool shows the audio progress timeline. Automatic chord detection can be connected later.',
-        ),
-        const SizedBox(height: 12),
-        _SearchTextField(
-          controller: _search,
-          hintText: 'Search songs with audio',
-          query: _query,
-          onChanged: (value) {
-            setState(() {
-              _query = value;
-            });
-          },
-          onClear: () {
-            _search.clear();
-            setState(() {
-              _query = '';
-            });
-          },
-        ),
-        const SizedBox(height: 12),
-        if (_selectedSong != null) _buildTimelineCard(context),
-        const SizedBox(height: 12),
-        Text(
-          'Songs with audio',
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        if (songsWithAudio.isEmpty)
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.timeline,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Chord Timeline Player',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
+                      ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
           const Card(
             child: Padding(
-              padding: EdgeInsets.all(16),
+              padding: EdgeInsets.all(12),
               child: Text(
-                'No songs with attached audio found. Attach MP3/audio in Edit Song first.',
-              ),
-            ),
-          )
-        else
-          ...songsWithAudio.map(
-            (song) => Card(
-              child: ListTile(
-                leading: CircleAvatar(
-                  child: Text(song.originalKey),
-                ),
-                title: Text(
-                  song.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: Text(
-                  song.artist.isEmpty
-                      ? 'Key: ${song.originalKey} • Audio attached'
-                      : '${song.artist} • Key: ${song.originalKey}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                selected: _selectedSong?.uid == song.uid,
-                onTap: () {
-                  _loadSong(song);
-                },
+                'Choose a song with MP3/audio. Add chord markers while the song plays, then use it for practice with A-B loop and guitar chord diagram.',
               ),
             ),
           ),
-      ],
-    );
-  }
-
-  Widget _buildTimelineCard(BuildContext context) {
-    final song = _selectedSong!;
-
-    final progress = _duration.inMilliseconds <= 0
-        ? 0.0
-        : (_position.inMilliseconds / _duration.inMilliseconds).clamp(0.0, 1.0);
-
-    final canSeek = _loadedPath != null && _duration.inMilliseconds > 0;
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          children: [
-            Icon(
-              Icons.timeline,
-              size: 48,
-              color: Theme.of(context).colorScheme.primary,
-            ),
-            const SizedBox(height: 8),
-            Text(
-              song.title,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            const SizedBox(height: 4),
-            Text(
-              song.artist.isEmpty
-                  ? 'Key: ${song.originalKey}'
-                  : '${song.artist} • Key: ${song.originalKey}',
-              textAlign: TextAlign.center,
-            ),
-            if (_error != null) ...[
-              const SizedBox(height: 12),
+          const SizedBox(height: 8),
+          _SearchTextField(
+            controller: _search,
+            hintText: 'Search songs with audio',
+            query: _query,
+            onChanged: (value) {
+              setState(() {
+                _query = value;
+              });
+            },
+            onClear: () {
+              _search.clear();
+              setState(() {
+                _query = '';
+              });
+            },
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
               Text(
-                _error!,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.error,
-                ),
+                'Songs with audio',
+                style: Theme.of(context).textTheme.titleSmall,
               ),
-            ] else ...[
-              const SizedBox(height: 18),
-              LinearProgressIndicator(value: progress),
-              const SizedBox(height: 8),
-              Text('${_format(_position)} / ${_format(_duration)}'),
-              const SizedBox(height: 12),
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  FilledButton.tonalIcon(
-                    onPressed: canSeek
-                        ? () => _seekBy(const Duration(seconds: -10))
-                        : null,
-                    icon: const Icon(Icons.replay_10),
-                    label: const Text('10s'),
-                  ),
-                  FilledButton.icon(
-                    onPressed: _loadedPath == null ? null : _togglePlay,
-                    icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
-                    label: Text(_playing ? 'Pause' : 'Play audio'),
-                  ),
-                  FilledButton.tonalIcon(
-                    onPressed: canSeek
-                        ? () => _seekBy(const Duration(seconds: 10))
-                        : null,
-                    icon: const Icon(Icons.forward_10),
-                    label: const Text('10s'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Detected chord timeline will appear here once automatic chord analysis is connected.',
-                textAlign: TextAlign.center,
+              const Spacer(),
+              Text(
+                '${songsWithAudio.length}',
+                style: Theme.of(context).textTheme.labelMedium,
               ),
             ],
-          ],
-        ),
+          ),
+          const SizedBox(height: 6),
+          Expanded(
+            child: songsWithAudio.isEmpty
+                ? const _CompactInfoCard(
+                    icon: Icons.audio_file_outlined,
+                    message:
+                        'No songs with attached audio found. Attach MP3/audio in Edit Song first.',
+                  )
+                : ListView.separated(
+                    padding: EdgeInsets.zero,
+                    itemCount: songsWithAudio.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 6),
+                    itemBuilder: (context, index) {
+                      final song = songsWithAudio[index];
+
+                      return Card(
+                        child: ListTile(
+                          dense: true,
+                          visualDensity: VisualDensity.compact,
+                          leading: CircleAvatar(
+                            radius: 18,
+                            child: Text(
+                              song.originalKey,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                          title: Text(
+                            song.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            song.artist.isEmpty
+                                ? 'Key: ${song.originalKey} • Audio attached'
+                                : '${song.artist} • Key: ${song.originalKey}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () {
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => ChordTimelinePlayerScreen(
+                                  song: song,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
       ),
     );
   }
+}
 
-  String _format(Duration duration) {
-    final totalHours = duration.inHours;
-    final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
+class _CompactInfoCard extends StatelessWidget {
+  const _CompactInfoCard({
+    required this.icon,
+    required this.message,
+  });
 
-    if (totalHours > 0) {
-      return '${totalHours.toString().padLeft(2, '0')}:$minutes:$seconds';
-    }
+  final IconData icon;
+  final String message;
 
-    return '$minutes:$seconds';
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 44,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+              const SizedBox(height: 10),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
