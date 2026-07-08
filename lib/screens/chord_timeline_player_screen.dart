@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../core/audio_chord_analysis_service.dart';
@@ -10,6 +11,7 @@ import '../core/chord_timeline_store.dart';
 import '../core/song_content_normalizer.dart';
 import '../models/chord_timeline_marker.dart';
 import '../models/song.dart';
+import '../core/verified_chord_sheet_parser.dart';
 
 enum _TimelineBottomMode {
   fullScreen,
@@ -509,14 +511,6 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     await _saveMarkers();
   }
 
-  Future<void> _deleteMarker(ChordTimelineMarker marker) async {
-    setState(() {
-      _markers.removeWhere((item) => item.id == marker.id);
-    });
-
-    await _saveMarkers();
-  }
-
   Future<ChordTimelineMarker?> _showMarkerSheet({
     ChordTimelineMarker? existing,
     required Duration initialTime,
@@ -570,6 +564,264 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     await _store.clearMarkers(widget.song.uid);
   }
 
+  Future<void> _copyChordsBySection() async {
+    final verifiedSheetText = VerifiedChordSheetParser.formatChordsBySection(
+      widget.song.content,
+    );
+
+    if (verifiedSheetText.trim().isNotEmpty) {
+      await Clipboard.setData(
+        ClipboardData(text: verifiedSheetText),
+      );
+
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Copied verified chord sheet by section.'),
+        ),
+      );
+      return;
+    }
+
+    final text = _buildChordsBySectionText();
+
+    if (text.trim().isEmpty) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'No verified chord sheet found. Add chords like {G}, {D/F#}, {Em}, {C} in Edit Song.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    await Clipboard.setData(
+      ClipboardData(text: text),
+    );
+
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Copied verified timeline chords by section.'),
+      ),
+    );
+  }
+
+  String _buildChordsBySectionText({
+    int barsPerRow = 4,
+  }) {
+    if (_markers.isEmpty) return '';
+
+    final sections = _buildCopiedSections(
+      barsPerRow: barsPerRow,
+    );
+
+    if (sections.isEmpty) return '';
+
+    final output = <String>[];
+
+    for (final section in sections) {
+      if (section.rows.isEmpty) continue;
+
+      output.add('${section.name}:');
+
+      final compressedRows = _compressRepeatedRows(section.rows);
+
+      for (final row in compressedRows) {
+        output.add(row);
+      }
+
+      output.add('');
+    }
+
+    return output.join('\n').trim();
+  }
+
+  List<_CopiedChordSection> _buildCopiedSections({
+    required int barsPerRow,
+  }) {
+    final sortedMarkers = [..._markers]
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    final sections = <_CopiedChordSection>[];
+
+    _CopiedChordSection? currentSection;
+    var currentSectionStartBar = 0;
+
+    void startSection({
+      required String name,
+      required int barIndex,
+    }) {
+      if (currentSection != null && currentSection!.rows.isNotEmpty) {
+        sections.add(currentSection!);
+      }
+
+      currentSection = _CopiedChordSection(name);
+      currentSectionStartBar = barIndex;
+    }
+
+    void addChordToCurrentSection({
+      required ChordTimelineMarker marker,
+      required int barIndex,
+    }) {
+      if (currentSection == null) return;
+
+      final relativeBar = math.max(0, barIndex - currentSectionStartBar);
+      final rowIndex = relativeBar ~/ barsPerRow;
+
+      while (currentSection!.rows.length <= rowIndex) {
+        currentSection!.rows.add(<String>[]);
+      }
+
+      final row = currentSection!.rows[rowIndex];
+      final chord = marker.chord.trim();
+
+      if (chord.isEmpty) return;
+
+      if (row.isEmpty || row.last != chord) {
+        row.add(chord);
+      }
+    }
+
+    for (final marker in sortedMarkers) {
+      final barIndex = _barMs <= 0 ? 0 : (marker.timeMs / _barMs).floor();
+      final sectionName = _sectionNameFromMarkerNote(marker.note);
+
+      if (sectionName != null) {
+        if (currentSection == null || currentSection!.name != sectionName) {
+          startSection(
+            name: sectionName,
+            barIndex: barIndex,
+          );
+        }
+      }
+
+      if (currentSection == null) {
+        continue;
+      }
+
+      addChordToCurrentSection(
+        marker: marker,
+        barIndex: barIndex,
+      );
+    }
+
+    if (currentSection != null && currentSection!.rows.isNotEmpty) {
+      sections.add(currentSection!);
+    }
+
+    for (final section in sections) {
+      section.rows.removeWhere((row) => row.isEmpty);
+    }
+
+    sections.removeWhere((section) => section.rows.isEmpty);
+
+    return sections;
+  }
+
+  List<String> _compressRepeatedRows(List<List<String>> rows) {
+    final output = <String>[];
+
+    var index = 0;
+
+    while (index < rows.length) {
+      final currentRow = rows[index];
+      var repeatCount = 1;
+
+      while (index + repeatCount < rows.length &&
+          _sameChordRow(currentRow, rows[index + repeatCount])) {
+        repeatCount++;
+      }
+
+      final rowText = currentRow.join('  ');
+
+      if (repeatCount > 1) {
+        output.add('$rowText (${repeatCount}x)');
+      } else {
+        output.add(rowText);
+      }
+
+      index += repeatCount;
+    }
+
+    return output;
+  }
+
+  bool _sameChordRow(List<String> first, List<String> second) {
+    if (first.length != second.length) return false;
+
+    for (var index = 0; index < first.length; index++) {
+      if (first[index] != second[index]) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  String? _sectionNameFromMarkerNote(String note) {
+    final clean = note
+        .trim()
+        .replaceAll('_', ' ')
+        .replaceAll('-', ' ')
+        .replaceAll(RegExp(r'\s+'), ' ');
+
+    if (clean.isEmpty) return null;
+
+    final lower = clean.toLowerCase();
+
+    if (lower.startsWith('draft ')) return null;
+
+    final match = RegExp(
+      r'^(intro|verse|pre chorus|chorus|refrain|instrumental|interlude|bridge|tag|vamp|breakdown|build|solo|outro|ending)(\s+\d+)?$',
+    ).firstMatch(lower);
+
+    if (match == null) return null;
+
+    final section = match.group(1) ?? '';
+    final number = (match.group(2) ?? '').trim();
+
+    switch (section) {
+      case 'intro':
+        return number.isEmpty ? 'INTRO' : 'INTRO $number';
+      case 'verse':
+        return number.isEmpty ? 'VERSE' : 'VERSE $number';
+      case 'pre chorus':
+        return number.isEmpty ? 'PRE-CHORUS' : 'PRE-CHORUS $number';
+      case 'chorus':
+        return number.isEmpty ? 'CHORUS' : 'CHORUS $number';
+      case 'refrain':
+        return number.isEmpty ? 'REFRAIN' : 'REFRAIN $number';
+      case 'instrumental':
+        return number.isEmpty ? 'INSTRUMENTAL' : 'INSTRUMENTAL $number';
+      case 'interlude':
+        return number.isEmpty ? 'INTERLUDE' : 'INTERLUDE $number';
+      case 'bridge':
+        return number.isEmpty ? 'BRIDGE' : 'BRIDGE $number';
+      case 'tag':
+        return number.isEmpty ? 'TAG' : 'TAG $number';
+      case 'vamp':
+        return number.isEmpty ? 'VAMP' : 'VAMP $number';
+      case 'breakdown':
+        return number.isEmpty ? 'BREAKDOWN' : 'BREAKDOWN $number';
+      case 'build':
+        return number.isEmpty ? 'BUILD' : 'BUILD $number';
+      case 'solo':
+        return number.isEmpty ? 'SOLO' : 'SOLO $number';
+      case 'outro':
+        return number.isEmpty ? 'OUTRO' : 'OUTRO $number';
+      case 'ending':
+        return number.isEmpty ? 'ENDING' : 'ENDING $number';
+      default:
+        return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final title = SongContentNormalizer.cleanTitle(widget.song.title);
@@ -606,6 +858,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                       _analyzeMp3AndSave(showSnackbar: true);
                     }
 
+                    if (value == 'copy_by_section') {
+                      _copyChordsBySection();
+                    }
+
                     if (value == 'clear') {
                       _clearAllMarkers();
                     }
@@ -622,6 +878,16 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                           Icon(Icons.auto_awesome),
                           SizedBox(width: 12),
                           Text('Analyze MP3 audio'),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'copy_by_section',
+                      child: Row(
+                        children: [
+                          Icon(Icons.copy_all_outlined),
+                          SizedBox(width: 12),
+                          Text('Copy chords by section'),
                         ],
                       ),
                     ),
@@ -1538,6 +1804,13 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }
 }
 
+class _CopiedChordSection {
+  _CopiedChordSection(this.name);
+
+  final String name;
+  final List<List<String>> rows = <List<String>>[];
+}
+
 class _MarkerEditorPage extends StatefulWidget {
   const _MarkerEditorPage({
     required this.existing,
@@ -1552,6 +1825,26 @@ class _MarkerEditorPage extends StatefulWidget {
 }
 
 class _MarkerEditorPageState extends State<_MarkerEditorPage> {
+  static const List<String> _sectionChoices = [
+    'Intro',
+    'Verse',
+    'Verse 1',
+    'Verse 2',
+    'Pre-Chorus',
+    'Chorus',
+    'Refrain',
+    'Instrumental',
+    'Interlude',
+    'Bridge',
+    'Tag',
+    'Vamp',
+    'Breakdown',
+    'Build',
+    'Solo',
+    'Outro',
+    'Ending',
+  ];
+
   late final TextEditingController _chordController;
   late final TextEditingController _noteController;
   late Duration _markerTime;
@@ -1591,6 +1884,70 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
     });
   }
 
+  void _setSection(String section) {
+    setState(() {
+      _noteController.text = section;
+    });
+  }
+
+  void _clearSection() {
+    setState(() {
+      _noteController.clear();
+    });
+  }
+
+  String _cleanSelectedSection(String value) {
+    final clean = value
+        .trim()
+        .replaceAll('_', ' ')
+        .replaceAll('-', ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .toLowerCase();
+
+    if (clean.startsWith('draft ')) {
+      return '';
+    }
+
+    switch (clean) {
+      case 'intro':
+        return 'Intro';
+      case 'verse':
+        return 'Verse';
+      case 'verse 1':
+        return 'Verse 1';
+      case 'verse 2':
+        return 'Verse 2';
+      case 'pre chorus':
+        return 'Pre-Chorus';
+      case 'chorus':
+        return 'Chorus';
+      case 'refrain':
+        return 'Refrain';
+      case 'instrumental':
+        return 'Instrumental';
+      case 'interlude':
+        return 'Interlude';
+      case 'bridge':
+        return 'Bridge';
+      case 'tag':
+        return 'Tag';
+      case 'vamp':
+        return 'Vamp';
+      case 'breakdown':
+        return 'Breakdown';
+      case 'build':
+        return 'Build';
+      case 'solo':
+        return 'Solo';
+      case 'outro':
+        return 'Outro';
+      case 'ending':
+        return 'Ending';
+      default:
+        return '';
+    }
+  }
+
   void _save() {
     final chord = _chordController.text.trim();
 
@@ -1611,12 +1968,14 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
   @override
   Widget build(BuildContext context) {
     final editing = widget.existing != null;
+    final selectedSection = _cleanSelectedSection(_noteController.text);
 
     return Scaffold(
       appBar: AppBar(
         title: Text(editing ? 'Edit chord marker' : 'Add chord marker'),
         actions: [
           IconButton(
+            tooltip: 'Save',
             onPressed: _save,
             icon: const Icon(Icons.save),
           ),
@@ -1629,9 +1988,11 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
                     'Time: ${_formatDuration(_markerTime)}',
+                    textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                           fontWeight: FontWeight.w900,
                         ),
@@ -1668,24 +2029,50 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
                       border: OutlineInputBorder(),
                     ),
                   ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Verified Section',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w900,
+                        ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final section in _sectionChoices)
+                        ChoiceChip(
+                          label: Text(section),
+                          selected: selectedSection == section,
+                          onSelected: (_) => _setSection(section),
+                        ),
+                    ],
+                  ),
                   const SizedBox(height: 12),
                   TextField(
                     controller: _noteController,
                     decoration: const InputDecoration(
-                      labelText: 'Note / lyric cue optional',
-                      hintText: 'Verse, Chorus, build, etc.',
+                      labelText: 'Section / note',
+                      hintText: 'Intro, Verse 1, Chorus, Bridge, Outro',
                       prefixIcon: Icon(Icons.notes),
                       border: OutlineInputBorder(),
                     ),
+                    onChanged: (_) {
+                      setState(() {});
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: _clearSection,
+                    icon: const Icon(Icons.clear),
+                    label: const Text('Clear section / note'),
                   ),
                   const SizedBox(height: 18),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: _save,
-                      icon: const Icon(Icons.save),
-                      label: const Text('Save marker'),
-                    ),
+                  FilledButton.icon(
+                    onPressed: _save,
+                    icon: const Icon(Icons.save),
+                    label: const Text('Save marker'),
                   ),
                 ],
               ),
@@ -2038,43 +2425,32 @@ class _GuitarChordDiagram extends StatelessWidget {
 
   static const Map<String, List<int>> _shapes = {
     'C': [-1, 3, 2, 0, 1, 0],
-    'C#': [-1, 4, 6, 6, 6, 4],
-    'Db': [-1, 4, 6, 6, 6, 4],
     'D': [-1, -1, 0, 2, 3, 2],
-    'D#': [-1, 6, 8, 8, 8, 6],
-    'Eb': [-1, 6, 8, 8, 8, 6],
     'E': [0, 2, 2, 1, 0, 0],
     'F': [1, 3, 3, 2, 1, 1],
+    'G': [3, 2, 0, 0, 3, 3],
+    'A': [-1, 0, 2, 2, 2, 0],
+    'B': [-1, 2, 4, 4, 4, 2],
+    'C#': [-1, 4, 6, 6, 6, 4],
+    'Db': [-1, 4, 6, 6, 6, 4],
+    'Eb': [-1, 6, 8, 8, 8, 6],
     'F#': [2, 4, 4, 3, 2, 2],
     'Gb': [2, 4, 4, 3, 2, 2],
-    'G': [3, 2, 0, 0, 3, 3],
-    'G#': [4, 6, 6, 5, 4, 4],
     'Ab': [4, 6, 6, 5, 4, 4],
-    'A': [-1, 0, 2, 2, 2, 0],
-    'A#': [-1, 1, 3, 3, 3, 1],
     'Bb': [-1, 1, 3, 3, 3, 1],
-    'B': [-1, 2, 4, 4, 4, 2],
+    'Am': [-1, 0, 2, 2, 1, 0],
+    'Bm': [-1, 2, 4, 4, 3, 2],
     'Cm': [-1, 3, 5, 5, 4, 3],
-    'C#m': [-1, 4, 6, 6, 5, 4],
-    'Dbm': [-1, 4, 6, 6, 5, 4],
     'Dm': [-1, -1, 0, 2, 3, 1],
-    'D#m': [-1, 6, 8, 8, 7, 6],
-    'Ebm': [-1, 6, 8, 8, 7, 6],
     'Em': [0, 2, 2, 0, 0, 0],
     'Fm': [1, 3, 3, 1, 1, 1],
     'F#m': [2, 4, 4, 2, 2, 2],
-    'Gbm': [2, 4, 4, 2, 2, 2],
     'Gm': [3, 5, 5, 3, 3, 3],
-    'G#m': [4, 6, 6, 4, 4, 4],
-    'Abm': [4, 6, 6, 4, 4, 4],
-    'Am': [-1, 0, 2, 2, 1, 0],
     'A#m': [-1, 1, 3, 3, 2, 1],
     'Bbm': [-1, 1, 3, 3, 2, 1],
-    'Bm': [-1, 2, 4, 4, 3, 2],
     'C7': [-1, 3, 2, 3, 1, 0],
     'D7': [-1, -1, 0, 2, 1, 2],
     'E7': [0, 2, 0, 1, 0, 0],
-    'F7': [1, 3, 1, 2, 1, 1],
     'G7': [3, 2, 0, 0, 0, 1],
     'A7': [-1, 0, 2, 0, 2, 0],
     'B7': [-1, 2, 1, 2, 0, 2],
@@ -2084,19 +2460,15 @@ class _GuitarChordDiagram extends StatelessWidget {
     'Fmaj7': [-1, -1, 3, 2, 1, 0],
     'Gmaj7': [3, 2, 0, 0, 0, 2],
     'Amaj7': [-1, 0, 2, 1, 2, 0],
-    'Bmaj7': [-1, 2, 4, 3, 4, 2],
+    'Am7': [-1, 0, 2, 0, 1, 0],
+    'Bm7': [-1, 2, 4, 2, 3, 2],
     'Cm7': [-1, 3, 5, 3, 4, 3],
     'Dm7': [-1, -1, 0, 2, 1, 1],
     'Em7': [0, 2, 0, 0, 0, 0],
-    'Fm7': [1, 3, 1, 1, 1, 1],
     'F#m7': [2, 4, 2, 2, 2, 2],
-    'Gm7': [3, 5, 3, 3, 3, 3],
-    'Am7': [-1, 0, 2, 0, 1, 0],
-    'Bm7': [-1, 2, 4, 2, 3, 2],
     'Csus4': [-1, 3, 3, 0, 1, 1],
     'Dsus4': [-1, -1, 0, 2, 3, 3],
     'Esus4': [0, 2, 2, 2, 0, 0],
-    'Fsus4': [1, 3, 3, 3, 1, 1],
     'Gsus4': [3, 3, 0, 0, 1, 3],
     'Asus4': [-1, 0, 2, 2, 3, 0],
     'Bsus4': [-1, 2, 4, 4, 5, 2],
@@ -2105,14 +2477,11 @@ class _GuitarChordDiagram extends StatelessWidget {
     'Esus2': [0, 2, 4, 4, 0, 0],
     'Gsus2': [3, 0, 0, 0, 3, 3],
     'Asus2': [-1, 0, 2, 2, 0, 0],
-    'Bsus2': [-1, 2, 4, 4, 2, 2],
     'Cadd9': [-1, 3, 2, 0, 3, 3],
     'Dadd9': [-1, -1, 0, 2, 3, 0],
     'Eadd9': [0, 2, 4, 1, 0, 0],
-    'Fadd9': [1, 3, 3, 2, 1, 3],
     'Gadd9': [3, 0, 0, 2, 0, 3],
     'Aadd9': [-1, 0, 2, 2, 0, 0],
-    'Badd9': [-1, 2, 4, 4, 2, 2],
     'D/F#': [2, 0, 0, 2, 3, 2],
     'G/B': [-1, 2, 0, 0, 3, 3],
     'C/E': [0, 3, 2, 0, 1, 0],

@@ -44,6 +44,7 @@ class AudioChordAnalysisService {
       ..fields['songUid'] = song.uid
       ..fields['bpm'] = song.bpm.toString()
       ..fields['beatsPerBar'] = _beatsPerBar(song.timeSignature).toString()
+      ..fields['mode'] = 'worship'
       ..files.add(
         await http.MultipartFile.fromPath(
           'file',
