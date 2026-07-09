@@ -7,18 +7,33 @@ import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../core/audio_chord_analysis_service.dart';
+import '../core/chord_analysis_alignment_service.dart';
 import '../core/chord_timeline_store.dart';
+import '../core/offline_chord_analyzer_service.dart';
 import '../core/song_content_normalizer.dart';
+import '../core/worship_clean_chord_service.dart';
 import '../models/chord_timeline_marker.dart';
 import '../models/song.dart';
-import '../core/verified_chord_sheet_parser.dart';
 
 enum _TimelineBottomMode {
   fullScreen,
   timeline,
+  staff,
   keyboard,
   guitar,
   settings,
+}
+
+enum _AnalyzerRunMode {
+  best,
+  server,
+  offline,
+}
+
+enum _TempoAnalysisMode {
+  half,
+  original,
+  doubleTempo,
 }
 
 class ChordTimelinePlayerScreen extends StatefulWidget {
@@ -59,6 +74,22 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   bool _playing = false;
   bool _focusMode = false;
   bool _abLoopEnabled = false;
+  bool _worshipCleanMode = true;
+  bool _melodySuppressor = false;
+
+  double _volume = 1.0;
+  double _playbackSpeed = 1.0;
+  int _transposeSteps = 0;
+  int? _meterOverride;
+  int? _targetBarCountOverride;
+
+  bool _autoDetectBpmBeforeAnalyze = true;
+  double? _detectedBpm;
+  int? _detectedBarCount;
+  String? _bpmAnalysisNote;
+
+  _TempoAnalysisMode _tempoAnalysisMode = _TempoAnalysisMode.original;
+  _AnalyzerRunMode _lastAnalyzerMode = _AnalyzerRunMode.server;
 
   String _loadingText = 'Loading audio...';
   String? _error;
@@ -69,6 +100,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   _TimelineBottomMode _bottomMode = _TimelineBottomMode.guitar;
 
   int get _beatsPerBar {
+    if (_meterOverride != null) {
+      return _meterOverride!;
+    }
+
     final first = widget.song.timeSignature.split('/').first.trim();
     final parsed = int.tryParse(first);
 
@@ -79,10 +114,32 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     return parsed;
   }
 
-  double get _beatMs {
-    final bpm = widget.song.bpm <= 0 ? 72 : widget.song.bpm;
-    return 60000 / bpm;
+  double get _effectiveBpm {
+    final targetBars = _targetBarCountOverride;
+
+    if (targetBars != null &&
+        targetBars > 0 &&
+        _duration.inMilliseconds > 0 &&
+        _beatsPerBar > 0) {
+      final computedBpm =
+          targetBars * _beatsPerBar * 60000 / _duration.inMilliseconds;
+
+      return computedBpm.clamp(30.0, 260.0).toDouble();
+    }
+
+    final base = widget.song.bpm <= 0 ? 72.0 : widget.song.bpm.toDouble();
+
+    switch (_tempoAnalysisMode) {
+      case _TempoAnalysisMode.half:
+        return math.max(30.0, base / 2.0);
+      case _TempoAnalysisMode.original:
+        return base;
+      case _TempoAnalysisMode.doubleTempo:
+        return math.min(260.0, base * 2.0);
+    }
   }
+
+  double get _beatMs => 60000 / _effectiveBpm;
 
   double get _barMs => _beatMs * _beatsPerBar;
 
@@ -170,8 +227,9 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     });
 
     try {
-      final savedMarkers = await _store.loadMarkers(widget.song.uid);
-      savedMarkers.sort((a, b) => a.timeMs.compareTo(b.timeMs));
+      final savedMarkers = _applyWorshipCleanMode(
+        await _store.loadMarkers(widget.song.uid),
+      )..sort((a, b) => a.timeMs.compareTo(b.timeMs));
 
       final audioPath = widget.song.audioPath;
 
@@ -187,6 +245,9 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         throw StateError('Attached audio file was not found.');
       }
 
+      await _player.setVolume(_volume);
+      await _player.setSpeed(_playbackSpeed);
+
       final loadedDuration = await _player.setFilePath(audioPath);
 
       if (!mounted) return;
@@ -197,7 +258,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       });
 
       if (savedMarkers.isEmpty) {
-        await _analyzeMp3AndSave(showSnackbar: false);
+        await _analyzeBestAccuracyAndSave(showSnackbar: false);
         return;
       }
 
@@ -216,13 +277,466 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     }
   }
 
+  List<ChordTimelineMarker> _applyWorshipCleanMode(
+    List<ChordTimelineMarker> markers,
+  ) {
+    return WorshipCleanChordService.applyMode(
+      markers: markers,
+      key: widget.song.originalKey,
+      enabled: _worshipCleanMode,
+    );
+  }
+
+  Future<void> _setWorshipCleanMode(bool value) async {
+    final updatedMarkers = WorshipCleanChordService.applyMode(
+      markers: _markers,
+      key: widget.song.originalKey,
+      enabled: value,
+    );
+
+    setState(() {
+      _worshipCleanMode = value;
+      _markers = updatedMarkers;
+    });
+
+    await _saveMarkers();
+
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          value
+              ? 'Worship Clean Mode ON. Chords simplified for worship team.'
+              : 'Worship Clean Mode OFF. Raw chords restored when available.',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _setVolume(double value) async {
+    setState(() {
+      _volume = value.clamp(0.0, 1.0).toDouble();
+    });
+
+    await _player.setVolume(_volume);
+  }
+
+  Future<void> _setPlaybackSpeed(double value) async {
+    setState(() {
+      _playbackSpeed = value.clamp(0.50, 1.50).toDouble();
+    });
+
+    await _player.setSpeed(_playbackSpeed);
+  }
+
+  void _setTranspose(int value) {
+    setState(() {
+      _transposeSteps = value.clamp(-12, 12).toInt();
+    });
+  }
+
+  void _clearTargetBarCount() {
+    setState(() {
+      _targetBarCountOverride = null;
+    });
+  }
+
+  void _nudgeTargetBarCount(int delta) {
+    final current = _targetBarCountOverride ?? _totalBars;
+
+    setState(() {
+      _targetBarCountOverride = (current + delta).clamp(1, 999).toInt();
+    });
+  }
+
+  Future<void> _showTargetBarCountDialog() async {
+    final controller = TextEditingController(
+      text: '${_targetBarCountOverride ?? _totalBars}',
+    );
+
+    final result = await showDialog<int>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Set timeline bars'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Yamaha shows more bars because it detected a faster timeline tempo. Your app used the saved song BPM, so 72 BPM gives about 86 bars for this audio.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: controller,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(
+                  labelText: 'Target bar count',
+                  hintText: 'Example: 155',
+                  helperText:
+                      'This recalculates the timeline BPM without changing audio speed.',
+                  border: const OutlineInputBorder(),
+                  prefixIcon: const Icon(Icons.view_timeline_outlined),
+                  suffixText: '${_effectiveBpm.round()} BPM',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, 0),
+              child: const Text('Auto'),
+            ),
+            FilledButton.icon(
+              onPressed: () {
+                final parsed = int.tryParse(controller.text.trim());
+                Navigator.pop(context, parsed);
+              },
+              icon: const Icon(Icons.check),
+              label: const Text('Apply'),
+            ),
+          ],
+        );
+      },
+    );
+
+    controller.dispose();
+
+    if (result == null) return;
+
+    setState(() {
+      if (result <= 0) {
+        _targetBarCountOverride = null;
+      } else {
+        _targetBarCountOverride = result.clamp(1, 999).toInt();
+      }
+    });
+  }
+
+
+  Future<void> _analyzeBpmGridFromAudio({
+    bool showSnackbar = true,
+  }) async {
+    setState(() {
+      _loading = true;
+      _loadingText = 'Analyzing BPM and timeline grid...';
+      _analysisError = null;
+    });
+
+    _AnalyzerDraftResult? serverResult;
+    _AnalyzerDraftResult? offlineResult;
+    Object? serverError;
+    Object? offlineError;
+
+    try {
+      if (mounted) {
+        setState(() {
+          _loadingText = 'Checking BPM from server analyzer...';
+        });
+      }
+
+      serverResult = await _runServerAnalyzerDraft();
+    } catch (error) {
+      serverError = error;
+    }
+
+    if (Platform.isAndroid) {
+      try {
+        if (mounted) {
+          setState(() {
+            _loadingText = 'Checking BPM from offline analyzer...';
+          });
+        }
+
+        offlineResult = await _runOfflineAnalyzerDraft();
+      } catch (error) {
+        offlineError = error;
+      }
+    }
+
+    if (!mounted) return;
+
+    final allMarkers = <ChordTimelineMarker>[
+      ...?serverResult?.markers,
+      ...?offlineResult?.markers,
+    ]..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    final durationMs = math.max(
+      math.max(serverResult?.durationMs ?? 0, offlineResult?.durationMs ?? 0),
+      _duration.inMilliseconds,
+    );
+
+    final estimate = _estimateBpmGrid(
+      markers: allMarkers,
+      durationMs: durationMs,
+      beatsPerBar: _beatsPerBar,
+    );
+
+    if (estimate == null) {
+      setState(() {
+        _analysisError = [
+          'BPM/Grid analysis failed.',
+          if (serverError != null) 'Server: $serverError',
+          if (offlineError != null) 'Offline: $offlineError',
+          if (!Platform.isAndroid) 'Offline analyzer runs on Android only.',
+          'Tip: You can still set Timeline Bars manually, for example 155.',
+        ].join('\n\n');
+        _loading = false;
+      });
+
+      if (showSnackbar && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not detect BPM/grid automatically.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    _applyBpmGridEstimate(
+      estimate: estimate,
+      sourceName: serverResult != null && offlineResult != null
+          ? 'Server + Offline'
+          : serverResult != null
+              ? 'Server'
+              : 'Offline',
+    );
+
+    if (!mounted) return;
+
+    setState(() {
+      _loading = false;
+    });
+
+    if (showSnackbar && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Detected ${estimate.bpm.round()} BPM grid • ${estimate.barCount} bars.',
+          ),
+        ),
+      );
+    }
+  }
+
+  void _autoApplyBpmGridFromAnalyzerResult({
+    required List<ChordTimelineMarker> markers,
+    required int durationMs,
+    required String sourceName,
+  }) {
+    if (!_autoDetectBpmBeforeAnalyze) return;
+
+    final effectiveDurationMs = math.max(
+      durationMs,
+      _duration.inMilliseconds,
+    );
+
+    final estimate = _estimateBpmGrid(
+      markers: markers,
+      durationMs: effectiveDurationMs,
+      beatsPerBar: _beatsPerBar,
+    );
+
+    if (estimate == null) return;
+
+    _applyBpmGridEstimate(
+      estimate: estimate,
+      sourceName: sourceName,
+    );
+  }
+
+  void _autoApplyBpmGridFromDrafts({
+    required _AnalyzerDraftResult? serverResult,
+    required _AnalyzerDraftResult? offlineResult,
+  }) {
+    if (!_autoDetectBpmBeforeAnalyze) return;
+
+    final allMarkers = <ChordTimelineMarker>[
+      ...?serverResult?.markers,
+      ...?offlineResult?.markers,
+    ]..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    final durationMs = math.max(
+      math.max(serverResult?.durationMs ?? 0, offlineResult?.durationMs ?? 0),
+      _duration.inMilliseconds,
+    );
+
+    final estimate = _estimateBpmGrid(
+      markers: allMarkers,
+      durationMs: durationMs,
+      beatsPerBar: _beatsPerBar,
+    );
+
+    if (estimate == null) return;
+
+    _applyBpmGridEstimate(
+      estimate: estimate,
+      sourceName: serverResult != null && offlineResult != null
+          ? 'Server + Offline'
+          : serverResult != null
+              ? 'Server'
+              : 'Offline',
+    );
+  }
+
+  void _applyBpmGridEstimate({
+    required _BpmGridEstimate estimate,
+    required String sourceName,
+  }) {
+    if (!mounted) return;
+
+    final detectedBars = estimate.barCount.clamp(1, 999).toInt();
+
+    setState(() {
+      _targetBarCountOverride = detectedBars;
+      _detectedBpm = estimate.bpm;
+      _detectedBarCount = detectedBars;
+      _tempoAnalysisMode = _TempoAnalysisMode.original;
+      _bpmAnalysisNote =
+          '$sourceName detected ${estimate.bpm.toStringAsFixed(1)} BPM • '
+          '$detectedBars bars • ${(estimate.confidence * 100).round()}% grid confidence';
+    });
+  }
+
+  _BpmGridEstimate? _estimateBpmGrid({
+    required List<ChordTimelineMarker> markers,
+    required int durationMs,
+    required int beatsPerBar,
+  }) {
+    if (durationMs <= 0 || beatsPerBar <= 0) return null;
+
+    final usableTimes = markers
+        .map((marker) => marker.timeMs)
+        .where((timeMs) => timeMs > 2500 && timeMs < durationMs - 1500)
+        .toSet()
+        .toList()
+      ..sort();
+
+    if (usableTimes.length < 4) {
+      final savedBpm = widget.song.bpm <= 0 ? 72.0 : widget.song.bpm.toDouble();
+      final bars = math.max(
+        1,
+        (durationMs / (60000 / savedBpm * beatsPerBar)).round(),
+      ).toInt();
+
+      return _BpmGridEstimate(
+        bpm: savedBpm,
+        barCount: bars,
+        confidence: 0.45,
+        score: 999,
+      );
+    }
+
+    _BpmGridEstimate? best;
+
+    for (var bpmTimesTwo = 110; bpmTimesTwo <= 360; bpmTimesTwo++) {
+      final bpm = bpmTimesTwo / 2.0;
+      final beatMs = 60000 / bpm;
+      final barMs = beatMs * beatsPerBar;
+
+      var gridScore = 0.0;
+      var intervalScore = 0.0;
+      var countedIntervals = 0;
+
+      for (final timeMs in usableTimes) {
+        final beatPosition = timeMs / beatMs;
+        final beatDistance = (beatPosition - beatPosition.round()).abs();
+
+        final barPosition = timeMs / barMs;
+        final barDistance = (barPosition - barPosition.round()).abs();
+
+        gridScore += math.min(beatDistance, barDistance * beatsPerBar * 0.72);
+      }
+
+      gridScore = gridScore / usableTimes.length;
+
+      for (var index = 1; index < usableTimes.length; index++) {
+        final delta = usableTimes[index] - usableTimes[index - 1];
+
+        if (delta < 900 || delta > 18000) continue;
+
+        final beats = delta / beatMs;
+        final beatDistance = (beats - beats.round()).abs();
+
+        final bars = delta / barMs;
+        final barDistance = (bars - bars.round()).abs();
+
+        intervalScore += math.min(beatDistance, barDistance * beatsPerBar * 0.65);
+        countedIntervals++;
+      }
+
+      if (countedIntervals > 0) {
+        intervalScore = intervalScore / countedIntervals;
+      } else {
+        intervalScore = 0.35;
+      }
+
+      final barCount = math.max(1, (durationMs / barMs).round()).toInt();
+      final durationBpm = barCount * beatsPerBar * 60000 / durationMs;
+      final durationPenalty = (durationBpm - bpm).abs() / 180.0;
+
+      final worshipRangePenalty = bpm < 68 || bpm > 156 ? 0.16 : 0.0;
+
+      final savedBpm = widget.song.bpm <= 0 ? bpm : widget.song.bpm.toDouble();
+      final savedDouble = savedBpm * 2;
+      final savedHalf = savedBpm / 2;
+      final familyBonus = [savedBpm, savedDouble, savedHalf].any(
+        (candidate) => (candidate - bpm).abs() <= 5,
+      )
+          ? -0.035
+          : 0.0;
+
+      final totalScore = gridScore * 0.56 +
+          intervalScore * 0.34 +
+          durationPenalty * 0.10 +
+          worshipRangePenalty +
+          familyBonus;
+
+      if (best == null || totalScore < best.score) {
+        final confidence = (1.0 - (totalScore * 1.65)).clamp(0.50, 0.99).toDouble();
+        best = _BpmGridEstimate(
+          bpm: bpm,
+          barCount: barCount,
+          confidence: confidence,
+          score: totalScore,
+        );
+      }
+    }
+
+    return best;
+  }
+
+  Future<void> _toggleMelodySuppressor(bool value) async {
+    setState(() {
+      _melodySuppressor = value;
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          value
+              ? 'Melody Suppressor UI is ON. Real vocal/melody removal will be connected in a later DSP update.'
+              : 'Melody Suppressor OFF.',
+        ),
+      ),
+    );
+  }
+
   Future<void> _analyzeMp3AndSave({
     bool showSnackbar = true,
   }) async {
     setState(() {
       _loading = true;
-      _loadingText = 'Detecting sections...';
+      _loadingText = 'Detecting sections from server...';
       _analysisError = null;
+      _lastAnalyzerMode = _AnalyzerRunMode.server;
     });
 
     try {
@@ -231,25 +745,35 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       );
 
       final result = await service.analyzeSong(widget.song);
-      final markers = result.markers
-        ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+      _autoApplyBpmGridFromAnalyzerResult(
+        markers: result.markers,
+        durationMs: result.durationMs,
+        sourceName: 'Server',
+      );
+
+      final markers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
+        markers: result.markers,
+        songKey: widget.song.originalKey,
+        bpm: _effectiveBpm.round(),
+        beatsPerBar: _beatsPerBar,
+        sourceName: 'Server',
+        worshipCleanMode: _worshipCleanMode,
+      )..sort((a, b) => a.timeMs.compareTo(b.timeMs));
 
       if (markers.isEmpty) {
-        await _store.clearMarkers(widget.song.uid);
-
         if (!mounted) return;
 
         setState(() {
-          _markers = <ChordTimelineMarker>[];
           _analysisError =
-              'Analyzer finished, but no chord blocks were detected. Try a clearer MP3/audio file.';
+              'Server analyzer finished, but no chord blocks were detected.';
           _loading = false;
         });
 
         if (showSnackbar && mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-              content: Text('No chords detected from this MP3.'),
+              content: Text('No chords detected from server analyzer.'),
             ),
           );
         }
@@ -282,7 +806,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Detected ${markers.length} chord block(s) from MP3 audio.',
+              'Server detected ${markers.length} chord block(s).',
             ),
           ),
         );
@@ -292,18 +816,696 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
       setState(() {
         _analysisError =
-            'MP3 analysis failed. Make sure the Python analyzer is running at $_audioAnalyzerBaseUrl.\n\n$error';
+            'Server analyzer failed. Current URL: $_audioAnalyzerBaseUrl\n\n$error';
         _loading = false;
       });
 
       if (showSnackbar && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('MP3 chord analysis failed. Check analyzer server.'),
+            content: Text(
+              'Server analyzer failed. You can use Offline Analyzer.',
+            ),
+          ),
+        );
+      }
+
+      if (!mounted || !Platform.isAndroid) return;
+
+      final useOffline = await showDialog<bool>(
+        context: context,
+        builder: (context) {
+          return AlertDialog(
+            title: const Text('Server analyzer failed'),
+            content: Text(
+              'The app cannot reach the Python analyzer server.\n\n'
+              'Current server:\n$_audioAnalyzerBaseUrl\n\n'
+              'Do you want to analyze this song offline on this phone instead?',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () {
+                  Navigator.pop(context, false);
+                },
+                child: const Text('Cancel'),
+              ),
+              FilledButton.icon(
+                onPressed: () {
+                  Navigator.pop(context, true);
+                },
+                icon: const Icon(Icons.phone_android),
+                label: const Text('Analyze Offline'),
+              ),
+            ],
+          );
+        },
+      );
+
+      if (useOffline == true) {
+        await _analyzeOfflineAndSave(showSnackbar: true);
+      }
+    }
+  }
+
+  Future<void> _analyzeOfflineAndSave({
+    bool showSnackbar = true,
+  }) async {
+    if (!Platform.isAndroid) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Offline analyzer is available on Android only.'),
+        ),
+      );
+      return;
+    }
+
+    setState(() {
+      _loading = true;
+      _loadingText = 'Analyzing offline on this phone...';
+      _analysisError = null;
+      _lastAnalyzerMode = _AnalyzerRunMode.offline;
+    });
+
+    try {
+      final service = OfflineChordAnalyzerService();
+      final result = await service.analyzeSong(widget.song);
+
+      _autoApplyBpmGridFromAnalyzerResult(
+        markers: result.markers,
+        durationMs: result.durationMs,
+        sourceName: 'Offline',
+      );
+
+      final markers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
+        markers: result.markers,
+        songKey: widget.song.originalKey,
+        bpm: _effectiveBpm.round(),
+        beatsPerBar: _beatsPerBar,
+        sourceName: 'Offline',
+        worshipCleanMode: _worshipCleanMode,
+      )..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+      if (markers.isEmpty) {
+        if (!mounted) return;
+
+        setState(() {
+          _analysisError =
+              'Offline analyzer finished, but no chord blocks were detected.';
+          _loading = false;
+        });
+
+        if (showSnackbar && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Offline analyzer found no chords.'),
+            ),
+          );
+        }
+
+        return;
+      }
+
+      await _store.saveMarkers(
+        songUid: widget.song.uid,
+        markers: markers,
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        _markers = markers;
+        _duration = result.durationMs > 0
+            ? Duration(milliseconds: result.durationMs)
+            : _duration;
+        _position = Duration.zero;
+        _loopA = null;
+        _loopB = null;
+        _abLoopEnabled = false;
+        _loading = false;
+      });
+
+      await _player.seek(Duration.zero);
+
+      if (showSnackbar && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Offline draft created with ${markers.length} chord block(s).',
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      if (!mounted) return;
+
+      setState(() {
+        _analysisError =
+            'Offline analyzer failed.\n\n$error\n\n'
+            'You can still use manual markers or verified chords.';
+        _loading = false;
+      });
+
+      if (showSnackbar && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Offline analyzer failed.'),
           ),
         );
       }
     }
+  }
+
+
+  Future<_AnalyzerDraftResult> _runServerAnalyzerDraft() async {
+    final service = AudioChordAnalysisService(
+      baseUrl: _audioAnalyzerBaseUrl,
+    );
+
+    final result = await service.analyzeSong(widget.song);
+    final markers = [...result.markers]
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    return _AnalyzerDraftResult(
+      source: 'Server',
+      durationMs: result.durationMs,
+      markers: markers,
+    );
+  }
+
+  Future<_AnalyzerDraftResult> _runOfflineAnalyzerDraft() async {
+    if (!Platform.isAndroid) {
+      throw UnsupportedError('Offline analyzer is available on Android only.');
+    }
+
+    final service = OfflineChordAnalyzerService();
+    final result = await service.analyzeSong(widget.song);
+    final markers = [...result.markers]
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    return _AnalyzerDraftResult(
+      source: 'Offline',
+      durationMs: result.durationMs,
+      markers: markers,
+    );
+  }
+
+  Future<void> _analyzeBestAccuracyAndSave({
+    bool showSnackbar = true,
+  }) async {
+    setState(() {
+      _loading = true;
+      _loadingText = 'Running Best Accuracy analysis...';
+      _analysisError = null;
+      _lastAnalyzerMode = _AnalyzerRunMode.best;
+    });
+
+    _AnalyzerDraftResult? serverResult;
+    _AnalyzerDraftResult? offlineResult;
+    Object? serverError;
+    Object? offlineError;
+
+    try {
+      if (mounted) {
+        setState(() {
+          _loadingText = 'Running server analyzer...';
+        });
+      }
+
+      serverResult = await _runServerAnalyzerDraft();
+    } catch (error) {
+      serverError = error;
+    }
+
+    if (Platform.isAndroid) {
+      try {
+        if (mounted) {
+          setState(() {
+            _loadingText = 'Running offline analyzer on this phone...';
+          });
+        }
+
+        offlineResult = await _runOfflineAnalyzerDraft();
+      } catch (error) {
+        offlineError = error;
+      }
+    }
+
+    if (!mounted) return;
+
+    if (serverResult == null && offlineResult == null) {
+      setState(() {
+        _analysisError = [
+          'Best Accuracy analysis failed.',
+          if (serverError != null) 'Server: $serverError',
+          if (offlineError != null) 'Offline: $offlineError',
+          if (!Platform.isAndroid) 'Offline analyzer runs on Android only.',
+        ].join('\n\n');
+        _loading = false;
+      });
+
+      if (showSnackbar && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Best Accuracy analysis failed.'),
+          ),
+        );
+      }
+
+      return;
+    }
+
+    if (mounted) {
+      setState(() {
+        _loadingText = 'Detecting BPM/grid from analyzer timing...';
+      });
+    }
+
+    _autoApplyBpmGridFromDrafts(
+      serverResult: serverResult,
+      offlineResult: offlineResult,
+    );
+
+    if (mounted) {
+      setState(() {
+        _loadingText = 'Comparing and merging analyzer results...';
+      });
+    }
+
+    final mergedMarkers = ChordAnalysisAlignmentService.mergeBestAccuracy(
+      serverMarkers: serverResult?.markers ?? <ChordTimelineMarker>[],
+      offlineMarkers: offlineResult?.markers ?? <ChordTimelineMarker>[],
+      songKey: widget.song.originalKey,
+      bpm: _effectiveBpm.round(),
+      beatsPerBar: _beatsPerBar,
+      worshipCleanMode: _worshipCleanMode,
+      highConfidence: 90,
+    );
+
+    final durationMs = math.max(
+      serverResult?.durationMs ?? 0,
+      offlineResult?.durationMs ?? 0,
+    );
+
+    final sourceText = serverResult != null && offlineResult != null
+        ? 'Server + Offline Consensus'
+        : serverResult != null
+            ? 'Server only'
+            : 'Offline only';
+
+    await _saveAnalyzerOutput(
+      markers: mergedMarkers,
+      durationMs: durationMs,
+      snackbarText:
+          '$sourceText created ${mergedMarkers.length} merged chord block(s).',
+      emptyMessage:
+          '$sourceText finished, but no chord blocks were detected.',
+      showSnackbar: showSnackbar,
+    );
+  }
+
+  Future<void> _saveAnalyzerOutput({
+    required List<ChordTimelineMarker> markers,
+    required int durationMs,
+    required String snackbarText,
+    required String emptyMessage,
+    required bool showSnackbar,
+  }) async {
+    final sortedMarkers = markers
+        .where((marker) => marker.chord.trim().isNotEmpty)
+        .toList()
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    if (sortedMarkers.isEmpty) {
+      if (!mounted) return;
+
+      setState(() {
+        _analysisError = emptyMessage;
+        _loading = false;
+      });
+
+      if (showSnackbar && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(emptyMessage)),
+        );
+      }
+
+      return;
+    }
+
+    await _store.saveMarkers(
+      songUid: widget.song.uid,
+      markers: sortedMarkers,
+    );
+
+    if (!mounted) return;
+
+    setState(() {
+      _markers = sortedMarkers;
+      _duration = durationMs > 0 ? Duration(milliseconds: durationMs) : _duration;
+      _position = Duration.zero;
+      _loopA = null;
+      _loopB = null;
+      _abLoopEnabled = false;
+      _loading = false;
+    });
+
+    await _player.seek(Duration.zero);
+
+    if (showSnackbar && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(snackbarText)),
+      );
+    }
+  }
+
+  List<ChordTimelineMarker> _mergeAnalyzerDrafts({
+    required List<ChordTimelineMarker> serverMarkers,
+    required List<ChordTimelineMarker> offlineMarkers,
+  }) {
+    final server = [...serverMarkers]
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+    final offline = [...offlineMarkers]
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    if (server.isEmpty) {
+      return _tagSingleAnalyzerMarkers(
+        markers: offline,
+        source: 'Offline',
+        fallbackConfidence: 78,
+      );
+    }
+
+    if (offline.isEmpty) {
+      return _tagSingleAnalyzerMarkers(
+        markers: server,
+        source: 'Server',
+        fallbackConfidence: 82,
+      );
+    }
+
+    final usedOfflineIndexes = <int>{};
+    final output = <ChordTimelineMarker>[];
+    final toleranceMs = _mergeToleranceMs;
+
+    for (final serverMarker in server) {
+      var bestOfflineIndex = -1;
+      var bestDistance = toleranceMs + 1;
+
+      for (var index = 0; index < offline.length; index++) {
+        if (usedOfflineIndexes.contains(index)) continue;
+
+        final distance = (offline[index].timeMs - serverMarker.timeMs).abs();
+
+        if (distance <= toleranceMs && distance < bestDistance) {
+          bestDistance = distance;
+          bestOfflineIndex = index;
+        }
+      }
+
+      if (bestOfflineIndex >= 0) {
+        usedOfflineIndexes.add(bestOfflineIndex);
+        output.add(
+          _mergeMarkerPair(
+            serverMarker: serverMarker,
+            offlineMarker: offline[bestOfflineIndex],
+          ),
+        );
+      } else {
+        output.add(
+          _mergeSingleMarker(
+            marker: serverMarker,
+            source: 'Server',
+            fallbackConfidence: 82,
+          ),
+        );
+      }
+    }
+
+    for (var index = 0; index < offline.length; index++) {
+      if (usedOfflineIndexes.contains(index)) continue;
+
+      output.add(
+        _mergeSingleMarker(
+          marker: offline[index],
+          source: 'Offline',
+          fallbackConfidence: 78,
+        ),
+      );
+    }
+
+    output.sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    final cleaned = <ChordTimelineMarker>[];
+
+    for (final marker in output) {
+      if (cleaned.isNotEmpty &&
+          _sameChordForConsensus(cleaned.last.chord, marker.chord) &&
+          (marker.timeMs - cleaned.last.timeMs).abs() <=
+              math.max(450, (_beatMs * 0.50).round())) {
+        continue;
+      }
+
+      cleaned.add(marker);
+    }
+
+    return cleaned;
+  }
+
+  int get _mergeToleranceMs {
+    final beat = _beatMs.isFinite ? _beatMs.round() : 750;
+    return math.max(800, math.min(2600, (beat * 1.25).round())).toInt();
+  }
+
+  List<ChordTimelineMarker> _tagSingleAnalyzerMarkers({
+    required List<ChordTimelineMarker> markers,
+    required String source,
+    required int fallbackConfidence,
+  }) {
+    return markers.map((marker) {
+      return _mergeSingleMarker(
+        marker: marker,
+        source: source,
+        fallbackConfidence: fallbackConfidence,
+      );
+    }).toList();
+  }
+
+  ChordTimelineMarker _mergeSingleMarker({
+    required ChordTimelineMarker marker,
+    required String source,
+    required int fallbackConfidence,
+  }) {
+    final confidence = _confidenceFromNote(
+      marker.note,
+      fallback: fallbackConfidence,
+    );
+
+    final label = confidence >= 90
+        ? '$source High Confidence • $confidence%'
+        : '$source Draft • $confidence% • Needs Review';
+
+    final remainingNote = _stripAnalyzerMetadata(marker.note);
+
+    return _copyMarkerWith(
+      marker,
+      id: '${_shortSource(source)}_${widget.song.uid}_${marker.timeMs}',
+      note: remainingNote.isEmpty ? label : '$label • $remainingNote',
+    );
+  }
+
+  ChordTimelineMarker _mergeMarkerPair({
+    required ChordTimelineMarker serverMarker,
+    required ChordTimelineMarker offlineMarker,
+  }) {
+    final serverConfidence = _confidenceFromNote(
+      serverMarker.note,
+      fallback: 82,
+    );
+    final offlineConfidence = _confidenceFromNote(
+      offlineMarker.note,
+      fallback: 78,
+    );
+
+    final sameChord = _sameChordForConsensus(
+      serverMarker.chord,
+      offlineMarker.chord,
+    );
+
+    if (sameChord) {
+      final confidence = math.min(
+        99,
+        math.max(serverConfidence, offlineConfidence) + 5,
+      );
+      final timeMs = ((serverMarker.timeMs + offlineMarker.timeMs) / 2).round();
+
+      return ChordTimelineMarker(
+        id: 'consensus_${widget.song.uid}_$timeMs',
+        timeMs: timeMs,
+        chord: serverMarker.chord.trim().isEmpty
+            ? offlineMarker.chord
+            : serverMarker.chord,
+        note: 'Consensus • $confidence% • Server + Offline agree',
+      );
+    }
+
+    final chooseServer = _shouldChooseServerChord(
+      serverConfidence: serverConfidence,
+      offlineConfidence: offlineConfidence,
+    );
+
+    final selected = chooseServer ? serverMarker : offlineMarker;
+    final other = chooseServer ? offlineMarker : serverMarker;
+    final selectedSource = chooseServer ? 'Server' : 'Offline';
+    final otherSource = chooseServer ? 'Offline' : 'Server';
+    final selectedConfidence = chooseServer ? serverConfidence : offlineConfidence;
+    final otherConfidence = chooseServer ? offlineConfidence : serverConfidence;
+    final timeMs = ((serverMarker.timeMs + offlineMarker.timeMs) / 2).round();
+
+    final needsReview = serverConfidence < 90 ||
+        offlineConfidence < 90 ||
+        (serverConfidence - offlineConfidence).abs() <= 5;
+
+    final label = needsReview
+        ? 'Needs Review • $selectedSource $selectedConfidence% selected'
+        : 'High Confidence • $selectedSource $selectedConfidence% selected';
+
+    return ChordTimelineMarker(
+      id: 'merged_${widget.song.uid}_$timeMs',
+      timeMs: timeMs,
+      chord: selected.chord,
+      note:
+          '$label • $otherSource suggested ${other.chord} $otherConfidence%',
+    );
+  }
+
+  bool _shouldChooseServerChord({
+    required int serverConfidence,
+    required int offlineConfidence,
+  }) {
+    if (serverConfidence >= 90 && offlineConfidence < 90) return true;
+    if (offlineConfidence >= 90 && serverConfidence < 90) return false;
+    if ((serverConfidence - offlineConfidence).abs() >= 6) {
+      return serverConfidence > offlineConfidence;
+    }
+
+    return true;
+  }
+
+  int _confidenceFromNote(
+    String note, {
+    required int fallback,
+  }) {
+    final match = RegExp(r'(\d{1,3})\s*%').firstMatch(note);
+
+    if (match == null) return fallback.clamp(1, 99);
+
+    final parsed = int.tryParse(match.group(1) ?? '');
+
+    if (parsed == null) return fallback.clamp(1, 99);
+
+    return parsed.clamp(1, 99);
+  }
+
+  String _stripAnalyzerMetadata(String note) {
+    final clean = note.trim();
+
+    if (clean.isEmpty) return '';
+
+    final parts = clean
+        .split('•')
+        .map((part) => part.trim())
+        .where((part) => part.isNotEmpty)
+        .where((part) {
+      final lower = part.toLowerCase();
+
+      if (lower.contains('%')) return false;
+      if (lower.contains('draft')) return false;
+      if (lower.contains('confidence')) return false;
+      if (lower.contains('needs review')) return false;
+      if (lower == 'server') return false;
+      if (lower == 'offline') return false;
+      if (lower.contains('server suggested')) return false;
+      if (lower.contains('offline suggested')) return false;
+      if (lower.contains('server + offline')) return false;
+      if (lower.contains('consensus')) return false;
+
+      return true;
+    }).toList();
+
+    return parts.join(' • ');
+  }
+
+  bool _sameChordForConsensus(String first, String second) {
+    return _normalizeChordForConsensus(first) == _normalizeChordForConsensus(second);
+  }
+
+  String _normalizeChordForConsensus(String chord) {
+    final clean = chord
+        .trim()
+        .replaceAll('{', '')
+        .replaceAll('}', '')
+        .replaceAll('♯', '#')
+        .replaceAll('♭', 'b')
+        .split('/')
+        .first;
+
+    final match = RegExp(r'^([A-Ga-g](?:#|b)?)(.*)$').firstMatch(clean);
+
+    if (match == null) return clean.toUpperCase();
+
+    final root = _normalizePitchForConsensus(match.group(1) ?? 'C');
+    final suffix = (match.group(2) ?? '').toLowerCase().trim();
+
+    if (suffix.startsWith('m') && !suffix.startsWith('maj')) return '${root}m';
+    if (suffix.contains('sus') || suffix.contains('add')) return root;
+    if (suffix.contains('7') || suffix.contains('9') || suffix.contains('11')) {
+      return suffix.startsWith('m') ? '${root}m' : root;
+    }
+
+    return root;
+  }
+
+  String _normalizePitchForConsensus(String note) {
+    final clean = note.trim().replaceAll('♯', '#').replaceAll('♭', 'b');
+
+    if (clean.isEmpty) return 'C';
+
+    final fixed = clean.substring(0, 1).toUpperCase() +
+        (clean.length > 1 ? clean.substring(1) : '');
+
+    switch (fixed) {
+      case 'Db':
+        return 'C#';
+      case 'Eb':
+        return 'D#';
+      case 'Gb':
+        return 'F#';
+      case 'Ab':
+        return 'G#';
+      case 'Bb':
+        return 'A#';
+      default:
+        return fixed;
+    }
+  }
+
+  String _shortSource(String source) {
+    return source.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_');
+  }
+
+  ChordTimelineMarker _copyMarkerWith(
+    ChordTimelineMarker marker, {
+    String? id,
+    int? timeMs,
+    String? chord,
+    String? note,
+  }) {
+    return ChordTimelineMarker(
+      id: id ?? marker.id,
+      timeMs: timeMs ?? marker.timeMs,
+      chord: chord ?? marker.chord,
+      note: note ?? marker.note,
+    );
   }
 
   Future<void> _togglePlay() async {
@@ -375,6 +1577,18 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     }
 
     return current;
+  }
+
+  ChordTimelineMarker? _nextMarker() {
+    final currentMs = _position.inMilliseconds;
+
+    for (final marker in _markers) {
+      if (marker.timeMs > currentMs) {
+        return marker;
+      }
+    }
+
+    return null;
   }
 
   List<ChordTimelineMarker> _markersForCell({
@@ -478,6 +1692,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   Future<void> _addMarkerAtCurrentTime() async {
     final result = await _showMarkerSheet(
       initialTime: _position,
+      displayTransposeSteps: _transposeSteps,
     );
 
     if (result == null) return;
@@ -494,6 +1709,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     final result = await _showMarkerSheet(
       existing: marker,
       initialTime: Duration(milliseconds: marker.timeMs),
+      displayTransposeSteps: _transposeSteps,
     );
 
     if (result == null) return;
@@ -514,6 +1730,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   Future<ChordTimelineMarker?> _showMarkerSheet({
     ChordTimelineMarker? existing,
     required Duration initialTime,
+    required int displayTransposeSteps,
   }) {
     return Navigator.of(context).push<ChordTimelineMarker>(
       MaterialPageRoute(
@@ -521,6 +1738,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         builder: (_) => _MarkerEditorPage(
           existing: existing,
           initialTime: initialTime,
+          displayTransposeSteps: displayTransposeSteps,
         ),
       ),
     );
@@ -565,7 +1783,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }
 
   Future<void> _copyChordsBySection() async {
-    final verifiedSheetText = VerifiedChordSheetParser.formatChordsBySection(
+    final verifiedSheetText = _formatVerifiedChordsBySectionFromContent(
       widget.song.content,
     );
 
@@ -592,7 +1810,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'No verified chord sheet found. Add chords like {G}, {D/F#}, {Em}, {C} in Edit Song.',
+            'No verified sections yet. Long press a chord marker, set Intro/Verse/Chorus/Bridge/Outro, then copy again.',
           ),
         ),
       );
@@ -610,6 +1828,392 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         content: Text('Copied verified timeline chords by section.'),
       ),
     );
+  }
+
+  Future<void> _showReanalysisSettingsDialog() async {
+    var analyzerMode = _lastAnalyzerMode;
+    var tempoMode = _tempoAnalysisMode;
+    var meter = _meterOverride ?? _beatsPerBar;
+    var clean = _worshipCleanMode;
+    var autoDetectBpm = _autoDetectBpmBeforeAnalyze;
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: const Text('Re-analysis Settings'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Analyzer',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w900,
+                          ),
+                    ),
+                    const SizedBox(height: 6),
+                    SegmentedButton<_AnalyzerRunMode>(
+                      segments: const [
+                        ButtonSegment(
+                          value: _AnalyzerRunMode.best,
+                          icon: Icon(Icons.auto_awesome),
+                          label: Text('Best'),
+                        ),
+                        ButtonSegment(
+                          value: _AnalyzerRunMode.server,
+                          icon: Icon(Icons.cloud_sync_outlined),
+                          label: Text('Server'),
+                        ),
+                        ButtonSegment(
+                          value: _AnalyzerRunMode.offline,
+                          icon: Icon(Icons.phone_android),
+                          label: Text('Offline'),
+                        ),
+                      ],
+                      selected: {analyzerMode},
+                      onSelectionChanged: (selected) {
+                        setDialogState(() {
+                          analyzerMode = selected.first;
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Tempo Analysis',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w900,
+                          ),
+                    ),
+                    const SizedBox(height: 6),
+                    SegmentedButton<_TempoAnalysisMode>(
+                      segments: const [
+                        ButtonSegment(
+                          value: _TempoAnalysisMode.half,
+                          label: Text('1/2'),
+                        ),
+                        ButtonSegment(
+                          value: _TempoAnalysisMode.original,
+                          label: Text('Original'),
+                        ),
+                        ButtonSegment(
+                          value: _TempoAnalysisMode.doubleTempo,
+                          label: Text('x2'),
+                        ),
+                      ],
+                      selected: {tempoMode},
+                      onSelectionChanged: (selected) {
+                        setDialogState(() {
+                          tempoMode = selected.first;
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Meter',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w900,
+                          ),
+                    ),
+                    const SizedBox(height: 6),
+                    SegmentedButton<int>(
+                      segments: const [
+                        ButtonSegment(value: 3, label: Text('3')),
+                        ButtonSegment(value: 4, label: Text('4')),
+                        ButtonSegment(value: 6, label: Text('6')),
+                      ],
+                      selected: {meter == 3 || meter == 6 ? meter : 4},
+                      onSelectionChanged: (selected) {
+                        setDialogState(() {
+                          meter = selected.first;
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    SwitchListTile.adaptive(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: autoDetectBpm,
+                      onChanged: (value) {
+                        setDialogState(() {
+                          autoDetectBpm = value;
+                        });
+                      },
+                      title: const Text('Analyze BPM / grid first'),
+                      subtitle: Text(
+                        autoDetectBpm
+                            ? 'Auto-adjust BPM/bars before chord alignment.'
+                            : 'Use saved BPM or manual Timeline Bars.',
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    SwitchListTile.adaptive(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: clean,
+                      onChanged: (value) {
+                        setDialogState(() {
+                          clean = value;
+                        });
+                      },
+                      title: const Text('Worship Clean Mode'),
+                      subtitle: Text(
+                        clean
+                            ? 'Simplify chords for worship team.'
+                            : 'Keep raw detected chords.',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Note: Phase 3A applies tempo and meter to the timeline display. Phase 3B will connect these settings deeper into the analyzer engine.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, 'cancel'),
+                  child: const Text('Cancel'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(context, 'apply'),
+                  child: const Text('Apply Only'),
+                ),
+                FilledButton.icon(
+                  onPressed: () => Navigator.pop(context, 'reanalyze'),
+                  icon: const Icon(Icons.auto_awesome),
+                  label: const Text('Re-analyze'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (action == null || action == 'cancel') return;
+
+    setState(() {
+      _lastAnalyzerMode = analyzerMode;
+      _tempoAnalysisMode = tempoMode;
+      _meterOverride = meter;
+      _autoDetectBpmBeforeAnalyze = autoDetectBpm;
+    });
+
+    if (_worshipCleanMode != clean) {
+      await _setWorshipCleanMode(clean);
+    }
+
+    if (action == 'reanalyze') {
+      if (analyzerMode == _AnalyzerRunMode.best) {
+        await _analyzeBestAccuracyAndSave(showSnackbar: true);
+      } else if (analyzerMode == _AnalyzerRunMode.offline) {
+        await _analyzeOfflineAndSave(showSnackbar: true);
+      } else {
+        await _analyzeMp3AndSave(showSnackbar: true);
+      }
+    }
+  }
+
+  String _formatVerifiedChordsBySectionFromContent(String content) {
+    final lines = content.replaceAll('\r\n', '\n').split('\n');
+
+    final sections = <String, List<List<String>>>{};
+    String currentSection = 'SONG';
+
+    for (final originalLine in lines) {
+      final line = originalLine.trim();
+
+      if (line.isEmpty) continue;
+
+      final sectionWithContent = RegExp(
+        r'^\s*(intro|verse|pre[-\s]?chorus|chorus|final chorus|refrain|instrumental|interlude|bridge|tag|vamp|breakdown|build|solo|outro|ending)(\s+\d+)?\s*:\s*(.*)$',
+        caseSensitive: false,
+      ).firstMatch(line);
+
+      if (sectionWithContent != null) {
+        currentSection = _normalizeSectionLabel(
+          '${sectionWithContent.group(1) ?? ''}${sectionWithContent.group(2) ?? ''}',
+        );
+
+        final rest = (sectionWithContent.group(3) ?? '').trim();
+
+        if (rest.isNotEmpty) {
+          final chords = _extractChordRow(rest);
+
+          if (chords.isNotEmpty) {
+            sections.putIfAbsent(currentSection, () => <List<String>>[]);
+            sections[currentSection]!.add(chords);
+          }
+        }
+
+        continue;
+      }
+
+      final bracketSection = RegExp(
+        r'^\s*[\[\(]\s*(intro|verse|pre[-\s]?chorus|chorus|final chorus|refrain|instrumental|interlude|bridge|tag|vamp|breakdown|build|solo|outro|ending)(\s+\d+)?\s*[\]\)]\s*$',
+        caseSensitive: false,
+      ).firstMatch(line);
+
+      if (bracketSection != null) {
+        currentSection = _normalizeSectionLabel(
+          '${bracketSection.group(1) ?? ''}${bracketSection.group(2) ?? ''}',
+        );
+        sections.putIfAbsent(currentSection, () => <List<String>>[]);
+        continue;
+      }
+
+      final chords = _extractChordRow(line);
+
+      if (chords.isNotEmpty) {
+        sections.putIfAbsent(currentSection, () => <List<String>>[]);
+        sections[currentSection]!.add(chords);
+      }
+    }
+
+    sections.removeWhere((_, rows) => rows.isEmpty);
+
+    if (sections.isEmpty) return '';
+
+    final output = <String>[];
+
+    for (final entry in sections.entries) {
+      if (entry.value.isEmpty) continue;
+
+      output.add('${entry.key}:');
+
+      final compressed = _compressRepeatedRows(entry.value);
+
+      for (final row in compressed) {
+        output.add(row);
+      }
+
+      output.add('');
+    }
+
+    return output.join('\n').trim();
+  }
+
+  List<String> _extractChordRow(String line) {
+    final inlineChordMatches = RegExp(
+      r'\{([^}]+)\}',
+    ).allMatches(line).map((match) => match.group(1)?.trim() ?? '').where(
+      (item) {
+        return _isChordToken(item);
+      },
+    ).toList();
+
+    if (inlineChordMatches.isNotEmpty) {
+      return _removeConsecutiveDuplicates(inlineChordMatches);
+    }
+
+    final normalized = line
+        .replaceAll('|', ' ')
+        .replaceAll(',', ' ')
+        .replaceAll('–', '-')
+        .replaceAll('—', '-')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+
+    if (normalized.isEmpty) return <String>[];
+
+    final tokens = normalized.split(' ');
+
+    if (tokens.isEmpty) return <String>[];
+
+    final chordTokens = tokens.where(_isChordToken).toList();
+
+    if (chordTokens.isEmpty) return <String>[];
+
+    final ratio = chordTokens.length / tokens.length;
+
+    if (ratio < 0.65) {
+      return <String>[];
+    }
+
+    return _removeConsecutiveDuplicates(chordTokens);
+  }
+
+  List<String> _removeConsecutiveDuplicates(List<String> values) {
+    final output = <String>[];
+
+    for (final value in values) {
+      final clean = value.trim();
+
+      if (clean.isEmpty) continue;
+
+      if (output.isEmpty || output.last != clean) {
+        output.add(clean);
+      }
+    }
+
+    return output;
+  }
+
+  bool _isChordToken(String value) {
+    final clean = value.trim();
+
+    if (clean.isEmpty) return false;
+
+    return RegExp(
+      r'^[A-G](?:#|b)?(?:m|min|maj|dim|aug|sus|add|M)?(?:\d+)?(?:[#b]?\d+)?(?:sus\d*)?(?:add\d*)?(?:/[A-G](?:#|b)?)?$',
+      caseSensitive: false,
+    ).hasMatch(clean);
+  }
+
+  String _normalizeSectionLabel(String value) {
+    final clean = value
+        .trim()
+        .replaceAll('_', ' ')
+        .replaceAll('-', ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .toLowerCase();
+
+    final numberMatch = RegExp(r'\s+(\d+)$').firstMatch(clean);
+    final number = numberMatch == null ? '' : ' ${numberMatch.group(1)}';
+
+    final base = clean.replaceAll(RegExp(r'\s+\d+$'), '');
+
+    switch (base) {
+      case 'intro':
+        return 'INTRO$number';
+      case 'verse':
+        return 'VERSE$number';
+      case 'pre chorus':
+        return 'PRE-CHORUS$number';
+      case 'chorus':
+        return 'CHORUS$number';
+      case 'final chorus':
+        return 'FINAL CHORUS';
+      case 'refrain':
+        return 'REFRAIN$number';
+      case 'instrumental':
+        return 'INSTRUMENTAL$number';
+      case 'interlude':
+        return 'INTERLUDE$number';
+      case 'bridge':
+        return 'BRIDGE$number';
+      case 'tag':
+        return 'TAG$number';
+      case 'vamp':
+        return 'VAMP$number';
+      case 'breakdown':
+        return 'BREAKDOWN$number';
+      case 'build':
+        return 'BUILD$number';
+      case 'solo':
+        return 'SOLO$number';
+      case 'outro':
+        return 'OUTRO$number';
+      case 'ending':
+        return 'ENDING$number';
+      default:
+        return value.trim().toUpperCase();
+    }
   }
 
   String _buildChordsBySectionText({
@@ -776,10 +2380,17 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     final lower = clean.toLowerCase();
 
     if (lower.startsWith('draft ')) return null;
+    if (lower.startsWith('offline draft')) return null;
+    if (lower.contains('needs verification')) return null;
+    if (lower.contains('cleaned from')) return null;
+    if (lower.contains('outside key')) return null;
+    if (lower.contains('borrowed')) return null;
+
+    final firstPart = clean.split('•').first.trim().toLowerCase();
 
     final match = RegExp(
-      r'^(intro|verse|pre chorus|chorus|refrain|instrumental|interlude|bridge|tag|vamp|breakdown|build|solo|outro|ending)(\s+\d+)?$',
-    ).firstMatch(lower);
+      r'^(intro|verse|pre chorus|chorus|final chorus|refrain|instrumental|interlude|bridge|tag|vamp|breakdown|build|solo|outro|ending)(\s+\d+)?$',
+    ).firstMatch(firstPart);
 
     if (match == null) return null;
 
@@ -795,6 +2406,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         return number.isEmpty ? 'PRE-CHORUS' : 'PRE-CHORUS $number';
       case 'chorus':
         return number.isEmpty ? 'CHORUS' : 'CHORUS $number';
+      case 'final chorus':
+        return 'FINAL CHORUS';
       case 'refrain':
         return number.isEmpty ? 'REFRAIN' : 'REFRAIN $number';
       case 'instrumental':
@@ -822,11 +2435,23 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     }
   }
 
+  String _displayChord(String chord) {
+    if (_transposeSteps == 0) return chord;
+    return _transposeChord(chord, _transposeSteps);
+  }
+
+  String _displayKey(String key) {
+    if (_transposeSteps == 0) return key;
+    return _transposeChord(key, _transposeSteps);
+  }
+
   @override
   Widget build(BuildContext context) {
     final title = SongContentNormalizer.cleanTitle(widget.song.title);
     final currentMarker = _currentMarker();
-    final currentChord = currentMarker?.chord ?? '—';
+    final nextMarker = _nextMarker();
+    final currentChord = _displayChord(currentMarker?.chord ?? '—');
+    final nextChord = nextMarker == null ? '—' : _displayChord(nextMarker.chord);
 
     return Scaffold(
       resizeToAvoidBottomInset: true,
@@ -836,12 +2461,32 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
               title: const Text('Chord Timeline'),
               actions: [
                 IconButton(
-                  tooltip: 'Analyze MP3 audio',
+                  tooltip: 'Analyze Best Accuracy: server + offline consensus',
+                  onPressed: _loading
+                      ? null
+                      : () => _analyzeBestAccuracyAndSave(showSnackbar: true),
+                  icon: const Icon(Icons.auto_awesome),
+                ),
+                IconButton(
+                  tooltip: 'Re-analysis settings',
+                  onPressed: _loading ? null : _showReanalysisSettingsDialog,
+                  icon: const Icon(Icons.tune),
+                ),
+                IconButton(
+                  tooltip: 'Analyze MP3 audio with server',
                   onPressed: _loading
                       ? null
                       : () => _analyzeMp3AndSave(showSnackbar: true),
-                  icon: const Icon(Icons.auto_awesome),
+                  icon: const Icon(Icons.cloud_sync_outlined),
                 ),
+                if (Platform.isAndroid)
+                  IconButton(
+                    tooltip: 'Analyze offline on phone',
+                    onPressed: _loading
+                        ? null
+                        : () => _analyzeOfflineAndSave(showSnackbar: true),
+                    icon: const Icon(Icons.phone_android),
+                  ),
                 IconButton(
                   tooltip: 'Fullscreen',
                   onPressed: () {
@@ -854,8 +2499,28 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                 ),
                 PopupMenuButton<String>(
                   onSelected: (value) {
+                    if (value == 'reanalyze_settings') {
+                      _showReanalysisSettingsDialog();
+                    }
+
+                    if (value == 'detect_bpm') {
+                      _analyzeBpmGridFromAudio(showSnackbar: true);
+                    }
+
+                    if (value == 'analyze_best') {
+                      _analyzeBestAccuracyAndSave(showSnackbar: true);
+                    }
+
                     if (value == 'analyze') {
                       _analyzeMp3AndSave(showSnackbar: true);
+                    }
+
+                    if (value == 'analyze_offline') {
+                      _analyzeOfflineAndSave(showSnackbar: true);
+                    }
+
+                    if (value == 'toggle_clean_mode') {
+                      _setWorshipCleanMode(!_worshipCleanMode);
                     }
 
                     if (value == 'copy_by_section') {
@@ -870,18 +2535,77 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                       _clearAbLoop();
                     }
                   },
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(
-                      value: 'analyze',
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(
+                      value: 'reanalyze_settings',
+                      child: Row(
+                        children: [
+                          Icon(Icons.tune),
+                          SizedBox(width: 12),
+                          Text('Re-analysis Settings'),
+                        ],
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: 'detect_bpm',
+                      child: Row(
+                        children: [
+                          Icon(Icons.speed),
+                          SizedBox(width: 12),
+                          Text('Analyze BPM / Bars'),
+                        ],
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: 'analyze_best',
                       child: Row(
                         children: [
                           Icon(Icons.auto_awesome),
                           SizedBox(width: 12),
-                          Text('Analyze MP3 audio'),
+                          Text('Analyze Best Accuracy'),
                         ],
                       ),
                     ),
+                    const PopupMenuItem(
+                      value: 'analyze',
+                      child: Row(
+                        children: [
+                          Icon(Icons.cloud_sync_outlined),
+                          SizedBox(width: 12),
+                          Text('Analyze MP3 audio - Server'),
+                        ],
+                      ),
+                    ),
+                    if (Platform.isAndroid)
+                      const PopupMenuItem(
+                        value: 'analyze_offline',
+                        child: Row(
+                          children: [
+                            Icon(Icons.phone_android),
+                            SizedBox(width: 12),
+                            Text('Analyze Offline'),
+                          ],
+                        ),
+                      ),
                     PopupMenuItem(
+                      value: 'toggle_clean_mode',
+                      child: Row(
+                        children: [
+                          Icon(
+                            _worshipCleanMode
+                                ? Icons.cleaning_services
+                                : Icons.cleaning_services_outlined,
+                          ),
+                          const SizedBox(width: 12),
+                          Text(
+                            _worshipCleanMode
+                                ? 'Worship Clean Mode: ON'
+                                : 'Worship Clean Mode: OFF',
+                          ),
+                        ],
+                      ),
+                    ),
+                    const PopupMenuItem(
                       value: 'copy_by_section',
                       child: Row(
                         children: [
@@ -891,7 +2615,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                         ],
                       ),
                     ),
-                    PopupMenuItem(
+                    const PopupMenuItem(
                       value: 'clear_loop',
                       child: Row(
                         children: [
@@ -901,7 +2625,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                         ],
                       ),
                     ),
-                    PopupMenuItem(
+                    const PopupMenuItem(
                       value: 'clear',
                       child: Row(
                         children: [
@@ -923,15 +2647,21 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                   child: Column(
                     children: [
                       if (_focusMode) _buildFocusTopBar(title),
-                      _buildPlayerHeader(title),
+                      _buildPlayerHeader(
+                        title: title,
+                        currentChord: currentChord,
+                        nextChord: nextChord,
+                      ),
                       _buildTransportControls(),
                       _buildCurrentChordStrip(
                         currentChord: currentChord,
+                        nextChord: nextChord,
                         currentMarker: currentMarker,
                       ),
                       Expanded(
                         child: _buildTimelineArea(
                           currentChord: currentChord,
+                          nextChord: nextChord,
                           currentMarker: currentMarker,
                         ),
                       ),
@@ -963,9 +2693,11 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  _loadingText == 'Detecting sections...'
-                      ? 'Analyzing MP3 audio and creating chord blocks.'
-                      : 'Preparing Chord Timeline Player.',
+                  _loadingText.contains('offline')
+                      ? 'This may take a while. The phone is analyzing the audio without internet.'
+                      : _loadingText.contains('server')
+                          ? 'The app is sending the MP3/audio to the analyzer server.'
+                          : 'Preparing Chord Timeline Player.',
                   textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
@@ -1042,7 +2774,11 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     );
   }
 
-  Widget _buildPlayerHeader(String title) {
+  Widget _buildPlayerHeader({
+    required String title,
+    required String currentChord,
+    required String nextChord,
+  }) {
     final maxMs = _duration.inMilliseconds <= 0
         ? 1.0
         : _duration.inMilliseconds.toDouble();
@@ -1090,13 +2826,53 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                         [
                           if (widget.song.artist.trim().isNotEmpty)
                             widget.song.artist.trim(),
-                          'Key: ${widget.song.originalKey}',
-                          '${widget.song.bpm} BPM',
+                          'Key: ${_displayKey(widget.song.originalKey)}',
+                          '${_effectiveBpm.round()} BPM',
+                          if (_detectedBpm != null)
+                            'Detected ${_detectedBpm!.toStringAsFixed(1)}',
+                          'Meter $_beatsPerBar',
+                          '${_totalBars} bars${_targetBarCountOverride == null ? '' : ' target'}',
                           '${_markers.length} blocks',
+                          _worshipCleanMode ? 'Clean ON' : 'Raw',
                         ].join(' • '),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.labelSmall,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Container(
+                  constraints: const BoxConstraints(minWidth: 76),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    color: Theme.of(context).colorScheme.secondaryContainer,
+                  ),
+                  child: Column(
+                    children: [
+                      Text(
+                        currentChord,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                              fontWeight: FontWeight.w900,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSecondaryContainer,
+                            ),
+                      ),
+                      Text(
+                        'Next: $nextChord',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSecondaryContainer,
+                            ),
                       ),
                     ],
                   ),
@@ -1257,6 +3033,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
   Widget _buildCurrentChordStrip({
     required String currentChord,
+    required String nextChord,
     required ChordTimelineMarker? currentMarker,
   }) {
     return Container(
@@ -1285,6 +3062,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
               [
                 'Bar ${_currentBar + 1}',
                 'Beat ${_currentBeat + 1}',
+                'Next $nextChord',
                 if ((currentMarker?.note ?? '').trim().isNotEmpty)
                   currentMarker!.note.trim(),
               ].join(' • '),
@@ -1304,6 +3082,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
   Widget _buildTimelineArea({
     required String currentChord,
+    required String nextChord,
     required ChordTimelineMarker? currentMarker,
   }) {
     if (_bottomMode == _TimelineBottomMode.fullScreen) {
@@ -1317,6 +3096,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         ),
         _buildBottomPanel(
           currentChord: currentChord,
+          nextChord: nextChord,
           currentMarker: currentMarker,
         ),
       ],
@@ -1343,7 +3123,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                         Text(
                           _analysisError == null
                               ? 'No chord blocks yet.'
-                              : 'MP3 analysis issue',
+                              : 'Analysis issue',
                           textAlign: TextAlign.center,
                           style:
                               Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -1353,16 +3133,41 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                         const SizedBox(height: 8),
                         Text(
                           _analysisError ??
-                              'Tap Analyze MP3 audio to detect chords from the attached song.',
+                              'Analyze with server, analyze offline, or add markers manually.',
                           textAlign: TextAlign.center,
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
                         const SizedBox(height: 12),
-                        FilledButton.icon(
-                          onPressed: () =>
-                              _analyzeMp3AndSave(showSnackbar: true),
-                          icon: const Icon(Icons.auto_awesome),
-                          label: const Text('Analyze MP3 Audio'),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            FilledButton.icon(
+                              onPressed: () =>
+                                  _analyzeBestAccuracyAndSave(showSnackbar: true),
+                              icon: const Icon(Icons.auto_awesome),
+                              label: const Text('Best Accuracy'),
+                            ),
+                            FilledButton.tonalIcon(
+                              onPressed: () =>
+                                  _analyzeMp3AndSave(showSnackbar: true),
+                              icon: const Icon(Icons.cloud_sync_outlined),
+                              label: const Text('Server'),
+                            ),
+                            if (Platform.isAndroid)
+                              FilledButton.tonalIcon(
+                                onPressed: () =>
+                                    _analyzeOfflineAndSave(showSnackbar: true),
+                                icon: const Icon(Icons.phone_android),
+                                label: const Text('Offline'),
+                              ),
+                            OutlinedButton.icon(
+                              onPressed: _showReanalysisSettingsDialog,
+                              icon: const Icon(Icons.tune),
+                              label: const Text('Settings'),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -1406,6 +3211,14 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
               );
 
               final marker = cellMarkers.isEmpty ? null : cellMarkers.first;
+              final displayMarker = marker == null
+                  ? null
+                  : ChordTimelineMarker(
+                      id: marker.id,
+                      timeMs: marker.timeMs,
+                      chord: _displayChord(marker.chord),
+                      note: marker.note,
+                    );
               final isCurrentBeat =
                   barIndex == _currentBar && beatIndex == _currentBeat;
 
@@ -1415,7 +3228,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                     right: beatIndex == _beatsPerBar - 1 ? 0 : 3,
                   ),
                   child: _TimelineBeatCell(
-                    marker: marker,
+                    marker: displayMarker,
                     selected: isCurrentBeat,
                     onTap: marker == null
                         ? () {
@@ -1443,6 +3256,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
   Widget _buildBottomPanel({
     required String currentChord,
+    required String nextChord,
     required ChordTimelineMarker? currentMarker,
   }) {
     switch (_bottomMode) {
@@ -1451,6 +3265,12 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
       case _TimelineBottomMode.timeline:
         return _buildMarkerSummaryPanel();
+
+      case _TimelineBottomMode.staff:
+        return _buildStaffPanel(
+          currentChord: currentChord,
+          nextChord: nextChord,
+        );
 
       case _TimelineBottomMode.keyboard:
         return _buildKeyboardPanel(currentChord);
@@ -1474,7 +3294,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         child: _markers.isEmpty
             ? const Center(
                 child: Text(
-                  'No chord markers yet.\nTap Analyze MP3 audio or tap the red button while the song plays.',
+                  'No chord markers yet.\nUse Server, Offline, or tap the red button while the song plays.',
                   textAlign: TextAlign.center,
                 ),
               )
@@ -1495,9 +3315,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(14),
-                        color: Theme.of(context)
-                            .colorScheme
-                            .surfaceContainerHighest,
+                        color:
+                            Theme.of(context).colorScheme.surfaceContainerHighest,
                       ),
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
@@ -1508,7 +3327,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                           ),
                           const SizedBox(height: 8),
                           Text(
-                            marker.chord,
+                            _displayChord(marker.chord),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context)
@@ -1528,6 +3347,57 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                   );
                 },
               ),
+      ),
+    );
+  }
+
+  Widget _buildStaffPanel({
+    required String currentChord,
+    required String nextChord,
+  }) {
+    return SizedBox(
+      height: 150,
+      child: Card(
+        margin: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.queue_music, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Staff Notation',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w900,
+                          ),
+                    ),
+                  ),
+                  Text(
+                    'Next: $nextChord',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelMedium,
+                  ),
+                ],
+              ),
+              Expanded(
+                child: CustomPaint(
+                  painter: _StaffNotationPainter(
+                    colorScheme: Theme.of(context).colorScheme,
+                    currentChord: currentChord,
+                    nextChord: nextChord,
+                  ),
+                  child: const SizedBox.expand(),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1581,136 +3451,485 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     required ChordTimelineMarker? currentMarker,
   }) {
     return SizedBox(
-      height: 135,
+      height: 185,
       child: Card(
-        margin: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+        margin: const EdgeInsets.fromLTRB(0, 0, 0, 0),
+        elevation: 0,
+        color: const Color(0xFF101010),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.zero,
+        ),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
-          child: Column(
-            children: [
-              Row(
-                children: [
-                  const SizedBox(width: 52),
-                  Expanded(
-                    child: Text(
-                      currentChord,
-                      textAlign: TextAlign.center,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.w900,
-                          ),
-                    ),
-                  ),
-                  const SizedBox(
-                    width: 52,
-                    child: Text(
-                      'Capo: 0',
-                      textAlign: TextAlign.right,
-                    ),
-                  ),
-                ],
-              ),
-              if ((currentMarker?.note ?? '').trim().isNotEmpty)
-                Text(
-                  currentMarker!.note,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              Expanded(
-                child: _GuitarChordDiagram(
-                  chord: currentChord,
-                ),
-              ),
-            ],
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+          child: _GuitarChordDiagram(
+            chord: currentChord,
+            note: currentMarker?.note ?? '',
+            capo: 0,
           ),
         ),
       ),
     );
   }
 
-  Widget _buildSettingsPanel() {
-    return SizedBox(
-      height: 132,
-      child: Card(
-        margin: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-          child: Column(
+  Widget _buildTimelineBarsRow() {
+    final targetLabel = _targetBarCountOverride == null
+        ? 'Auto $_totalBars'
+        : 'Target $_targetBarCountOverride';
+
+    return Container(
+      margin: const EdgeInsets.only(top: 2, bottom: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.view_timeline_outlined, size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Timeline Bars',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
+                      ),
+                ),
+                Text(
+                  '$targetLabel • ${_effectiveBpm.round()} BPM grid',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Less bars',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            onPressed: () => _nudgeTargetBarCount(-1),
+            icon: const Icon(Icons.remove_circle_outline),
+          ),
+          IconButton(
+            tooltip: 'Set bars',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            onPressed: _showTargetBarCountDialog,
+            icon: const Icon(Icons.edit_note),
+          ),
+          IconButton(
+            tooltip: 'More bars',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            onPressed: () => _nudgeTargetBarCount(1),
+            icon: const Icon(Icons.add_circle_outline),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: _targetBarCountOverride == null
+                ? null
+                : _clearTargetBarCount,
+            child: const Text('Auto'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBpmAnalysisCard() {
+    final detectedText = _bpmAnalysisNote ??
+        'Auto-detects BPM/grid from analyzer timing before aligning chords.';
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: Theme.of(context).colorScheme.secondaryContainer,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
             children: [
-              Row(
-                children: [
-                  const Icon(Icons.settings, size: 20),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Play Settings',
+              Icon(
+                Icons.speed,
+                size: 20,
+                color: Theme.of(context).colorScheme.onSecondaryContainer,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Analyze BPM / Bars',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
                             fontWeight: FontWeight.w900,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSecondaryContainer,
                           ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Analyzer: $_audioAnalyzerBaseUrl',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 2),
-              Text(
-                'A: ${_loopA == null ? "--:--" : _format(_loopA!)}  •  B: ${_loopB == null ? "--:--" : _format(_loopB!)}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const Spacer(),
-              Row(
-                children: [
-                  Expanded(
-                    child: SizedBox(
-                      height: 34,
-                      child: FilledButton.tonalIcon(
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        onPressed: _clearAbLoop,
-                        icon: const Icon(Icons.repeat, size: 18),
-                        label: const FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text('Clear A-B'),
-                        ),
-                      ),
+                    Text(
+                      detectedText,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSecondaryContainer,
+                          ),
                     ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                height: 30,
+                child: FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    visualDensity: VisualDensity.compact,
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: SizedBox(
-                      height: 34,
-                      child: FilledButton.tonalIcon(
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        onPressed: () => _analyzeMp3AndSave(showSnackbar: true),
-                        icon: const Icon(Icons.auto_awesome, size: 18),
-                        label: const FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text('Analyze'),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+                  onPressed: _loading
+                      ? null
+                      : () => _analyzeBpmGridFromAudio(showSnackbar: true),
+                  icon: const Icon(Icons.analytics_outlined, size: 16),
+                  label: const Text('Run'),
+                ),
               ),
             ],
           ),
+          SwitchListTile.adaptive(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            value: _autoDetectBpmBeforeAnalyze,
+            onChanged: (value) {
+              setState(() {
+                _autoDetectBpmBeforeAnalyze = value;
+              });
+            },
+            title: const Text(
+              'Use detected BPM before chord alignment',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Text(
+              _autoDetectBpmBeforeAnalyze
+                  ? 'ON: Best/Server/Offline analysis can adjust BPM grid first.'
+                  : 'OFF: keep saved song BPM or manual bar target.',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSettingsPanel() {
+    return SizedBox(
+      height: 278,
+      child: Card(
+        margin: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.settings, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Yamaha-style Play Settings',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w900,
+                        ),
+                  ),
+                ),
+                SizedBox(
+                  height: 32,
+                  child: FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: _showReanalysisSettingsDialog,
+                    icon: const Icon(Icons.tune, size: 16),
+                    label: const Text('Details'),
+                  ),
+                ),
+              ],
+            ),
+            _buildTimelineBarsRow(),
+            _buildBpmAnalysisCard(),
+            _buildSliderRow(
+              icon: Icons.volume_up,
+              label: 'Volume',
+              valueLabel: '${(_volume * 100).round()}%',
+              value: _volume,
+              min: 0,
+              max: 1,
+              divisions: 10,
+              onChanged: _setVolume,
+            ),
+            _buildSliderRow(
+              icon: Icons.speed,
+              label: 'Tempo',
+              valueLabel: '${(_playbackSpeed * 100).round()}%',
+              value: _playbackSpeed,
+              min: 0.50,
+              max: 1.50,
+              divisions: 20,
+              onChanged: _setPlaybackSpeed,
+            ),
+            _buildTransposeRow(),
+            SwitchListTile.adaptive(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              value: _melodySuppressor,
+              onChanged: _toggleMelodySuppressor,
+              title: const Text(
+                'Melody Suppressor',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: const Text(
+                'Experimental UI. Real melody removal comes later.',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              secondary: const Icon(Icons.graphic_eq),
+            ),
+            SwitchListTile.adaptive(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              value: _worshipCleanMode,
+              onChanged: (value) {
+                _setWorshipCleanMode(value);
+              },
+              title: const Text(
+                'Worship Clean Mode',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                _worshipCleanMode
+                    ? 'ON: simplify Dadd9, Asus4, Em7, Bm7'
+                    : 'OFF: show raw analyzer chords when available',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              secondary: Icon(
+                _worshipCleanMode
+                    ? Icons.cleaning_services
+                    : Icons.cleaning_services_outlined,
+              ),
+            ),
+            const SizedBox(height: 4),
+            SizedBox(
+              height: 36,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () => _analyzeBestAccuracyAndSave(showSnackbar: true),
+                icon: const Icon(Icons.auto_awesome, size: 18),
+                label: const FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text('Analyze Best Accuracy: Server + Offline'),
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 34,
+                    child: FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: _clearAbLoop,
+                      icon: const Icon(Icons.repeat, size: 18),
+                      label: const FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text('Clear A-B'),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: SizedBox(
+                    height: 34,
+                    child: FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: () => _analyzeMp3AndSave(showSnackbar: true),
+                      icon: const Icon(Icons.cloud_sync_outlined, size: 18),
+                      label: const FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text('Server'),
+                      ),
+                    ),
+                  ),
+                ),
+                if (Platform.isAndroid) ...[
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SizedBox(
+                      height: 34,
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed: () =>
+                            _analyzeOfflineAndSave(showSnackbar: true),
+                        icon: const Icon(Icons.phone_android, size: 18),
+                        label: const FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text('Offline'),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Server: $_audioAnalyzerBaseUrl',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildSliderRow({
+    required IconData icon,
+    required String label,
+    required String valueLabel,
+    required double value,
+    required double min,
+    required double max,
+    required int divisions,
+    required ValueChanged<double> onChanged,
+  }) {
+    return SizedBox(
+      height: 42,
+      child: Row(
+        children: [
+          Icon(icon, size: 20),
+          const SizedBox(width: 8),
+          SizedBox(
+            width: 72,
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+          ),
+          Expanded(
+            child: Slider(
+              min: min,
+              max: max,
+              divisions: divisions,
+              value: value,
+              onChanged: onChanged,
+            ),
+          ),
+          SizedBox(
+            width: 48,
+            child: Text(
+              valueLabel,
+              textAlign: TextAlign.right,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelSmall,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTransposeRow() {
+    return SizedBox(
+      height: 42,
+      child: Row(
+        children: [
+          const Icon(Icons.swap_vert_circle_outlined, size: 20),
+          const SizedBox(width: 8),
+          const SizedBox(
+            width: 72,
+            child: Text(
+              'Transpose',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontWeight: FontWeight.w800),
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            onPressed: () => _setTranspose(_transposeSteps - 1),
+            icon: const Icon(Icons.remove_circle_outline),
+          ),
+          Expanded(
+            child: Slider(
+              min: -12,
+              max: 12,
+              divisions: 24,
+              value: _transposeSteps.toDouble(),
+              onChanged: (value) => _setTranspose(value.round()),
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            onPressed: () => _setTranspose(_transposeSteps + 1),
+            icon: const Icon(Icons.add_circle_outline),
+          ),
+          SizedBox(
+            width: 36,
+            child: Text(
+              _transposeSteps == 0
+                  ? '0'
+                  : _transposeSteps > 0
+                      ? '+$_transposeSteps'
+                      : '$_transposeSteps',
+              textAlign: TextAlign.right,
+              style: Theme.of(context).textTheme.labelSmall,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1729,7 +3948,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                 icon: _focusMode
                     ? Icons.fullscreen_exit
                     : Icons.open_in_full_outlined,
-                label: 'Full\nScreen',
+                label: 'Full',
                 selected: _bottomMode == _TimelineBottomMode.fullScreen,
                 onTap: () {
                   setState(() {
@@ -1742,7 +3961,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
               ),
               _BottomModeButton(
                 icon: Icons.view_timeline_outlined,
-                label: 'Time\nLine',
+                label: 'Line',
                 selected: _bottomMode == _TimelineBottomMode.timeline,
                 onTap: () {
                   setState(() {
@@ -1752,8 +3971,19 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                 },
               ),
               _BottomModeButton(
+                icon: Icons.queue_music,
+                label: 'Staff',
+                selected: _bottomMode == _TimelineBottomMode.staff,
+                onTap: () {
+                  setState(() {
+                    _focusMode = false;
+                    _bottomMode = _TimelineBottomMode.staff;
+                  });
+                },
+              ),
+              _BottomModeButton(
                 icon: Icons.piano,
-                label: 'Key\nboard',
+                label: 'Keys',
                 selected: _bottomMode == _TimelineBottomMode.keyboard,
                 onTap: () {
                   setState(() {
@@ -1775,7 +4005,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
               ),
               _BottomModeButton(
                 icon: Icons.tune,
-                label: 'Play\nSettings',
+                label: 'Tools',
                 selected: _bottomMode == _TimelineBottomMode.settings,
                 onTap: () {
                   setState(() {
@@ -1811,14 +4041,43 @@ class _CopiedChordSection {
   final List<List<String>> rows = <List<String>>[];
 }
 
+
+class _AnalyzerDraftResult {
+  const _AnalyzerDraftResult({
+    required this.source,
+    required this.durationMs,
+    required this.markers,
+  });
+
+  final String source;
+  final int durationMs;
+  final List<ChordTimelineMarker> markers;
+}
+
+class _BpmGridEstimate {
+  const _BpmGridEstimate({
+    required this.bpm,
+    required this.barCount,
+    required this.confidence,
+    required this.score,
+  });
+
+  final double bpm;
+  final int barCount;
+  final double confidence;
+  final double score;
+}
+
 class _MarkerEditorPage extends StatefulWidget {
   const _MarkerEditorPage({
     required this.existing,
     required this.initialTime,
+    required this.displayTransposeSteps,
   });
 
   final ChordTimelineMarker? existing;
   final Duration initialTime;
+  final int displayTransposeSteps;
 
   @override
   State<_MarkerEditorPage> createState() => _MarkerEditorPageState();
@@ -1832,6 +4091,7 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
     'Verse 2',
     'Pre-Chorus',
     'Chorus',
+    'Final Chorus',
     'Refrain',
     'Instrumental',
     'Interlude',
@@ -1908,6 +4168,10 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
       return '';
     }
 
+    if (clean.startsWith('offline draft')) {
+      return '';
+    }
+
     switch (clean) {
       case 'intro':
         return 'Intro';
@@ -1921,6 +4185,8 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
         return 'Pre-Chorus';
       case 'chorus':
         return 'Chorus';
+      case 'final chorus':
+        return 'Final Chorus';
       case 'refrain':
         return 'Refrain';
       case 'instrumental':
@@ -2022,11 +4288,14 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
                     controller: _chordController,
                     autofocus: true,
                     textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'Chord',
                       hintText: 'G, D/F#, Em, Asus4',
-                      prefixIcon: Icon(Icons.music_note),
-                      border: OutlineInputBorder(),
+                      helperText: widget.displayTransposeSteps == 0
+                          ? null
+                          : 'Timeline is visually transposed by ${widget.displayTransposeSteps}. Save the original chord here.',
+                      prefixIcon: const Icon(Icons.music_note),
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 16),
@@ -2189,15 +4458,16 @@ class _BottomModeButton extends StatelessWidget {
             children: [
               Icon(
                 icon,
+                size: 21,
                 color: selected ? colorScheme.primary : colorScheme.onSurface,
               ),
               const SizedBox(height: 2),
               Text(
                 label,
                 textAlign: TextAlign.center,
-                maxLines: 2,
+                maxLines: 1,
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: 10.5,
                   height: 1.0,
                   fontWeight: FontWeight.w900,
                   color: selected ? colorScheme.primary : colorScheme.onSurface,
@@ -2208,6 +4478,234 @@ class _BottomModeButton extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+class _StaffNotationPainter extends CustomPainter {
+  const _StaffNotationPainter({
+    required this.colorScheme,
+    required this.currentChord,
+    required this.nextChord,
+  });
+
+  final ColorScheme colorScheme;
+  final String currentChord;
+  final String nextChord;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final linePaint = Paint()
+      ..color = colorScheme.onSurface.withValues(alpha: 0.58)
+      ..strokeWidth = 1.1;
+
+    final notePaint = Paint()
+      ..color = colorScheme.primary
+      ..style = PaintingStyle.fill;
+
+    final nextPaint = Paint()
+      ..color = colorScheme.secondary
+      ..style = PaintingStyle.fill;
+
+    final textPainter = TextPainter(
+      textDirection: TextDirection.ltr,
+      textAlign: TextAlign.center,
+    );
+
+    final top = size.height * 0.22;
+    final gap = size.height * 0.105;
+
+    for (var i = 0; i < 5; i++) {
+      final y = top + gap * i;
+      canvas.drawLine(Offset(8, y), Offset(size.width - 8, y), linePaint);
+    }
+
+    textPainter.text = TextSpan(
+      text: '𝄞',
+      style: TextStyle(
+        color: colorScheme.onSurface,
+        fontSize: 32,
+        fontWeight: FontWeight.w800,
+      ),
+    );
+    textPainter.layout();
+    textPainter.paint(canvas, Offset(12, top - gap * 0.65));
+
+    _drawChordNotes(
+      canvas: canvas,
+      size: size,
+      chord: currentChord,
+      xStart: size.width * 0.34,
+      paint: notePaint,
+      label: 'Now',
+    );
+
+    _drawChordNotes(
+      canvas: canvas,
+      size: size,
+      chord: nextChord,
+      xStart: size.width * 0.68,
+      paint: nextPaint,
+      label: 'Next',
+    );
+  }
+
+  void _drawChordNotes({
+    required Canvas canvas,
+    required Size size,
+    required String chord,
+    required double xStart,
+    required Paint paint,
+    required String label,
+  }) {
+    final tones = _chordTones(chord).toList();
+    final top = size.height * 0.22;
+    final gap = size.height * 0.105;
+    final textPainter = TextPainter(
+      textDirection: TextDirection.ltr,
+      textAlign: TextAlign.center,
+    );
+
+    textPainter.text = TextSpan(
+      text: '$label: $chord',
+      style: TextStyle(
+        color: colorScheme.onSurface,
+        fontSize: 11,
+        fontWeight: FontWeight.w900,
+      ),
+    );
+    textPainter.layout(maxWidth: size.width * 0.30);
+    textPainter.paint(
+      canvas,
+      Offset(xStart - textPainter.width / 2, 0),
+    );
+
+    for (var i = 0; i < tones.length; i++) {
+      final note = tones[i];
+      final y = _staffY(note, top, gap);
+      final x = xStart + i * 18;
+      final rect = Rect.fromCenter(
+        center: Offset(x, y),
+        width: 17,
+        height: 11,
+      );
+      canvas.drawOval(rect, paint);
+    }
+  }
+
+  double _staffY(String note, double top, double gap) {
+    const order = {
+      'C': 5.0,
+      'C#': 5.0,
+      'D': 4.5,
+      'D#': 4.5,
+      'E': 4.0,
+      'F': 3.5,
+      'F#': 3.5,
+      'G': 3.0,
+      'G#': 3.0,
+      'A': 2.5,
+      'A#': 2.5,
+      'B': 2.0,
+    };
+
+    return top + (order[note] ?? 3.0) * gap;
+  }
+
+  Set<String> _chordTones(String value) {
+    final root = _rootFromChord(value);
+    final rootIndex = _noteIndex(root) ?? 0;
+    final lower = value.toLowerCase();
+    final minor = lower.contains('m') && !lower.contains('maj');
+
+    final intervals = <int>[0, minor ? 3 : 4, 7];
+
+    if (lower.contains('7')) {
+      intervals.add(10);
+    }
+
+    return intervals.map((interval) => _noteName(rootIndex + interval)).toSet();
+  }
+
+  String _rootFromChord(String value) {
+    final clean = value
+        .trim()
+        .replaceAll('{', '')
+        .replaceAll('}', '')
+        .replaceAll('♯', '#')
+        .replaceAll('♭', 'b');
+
+    final match = RegExp(r'^([A-Ga-g](?:#|b)?)').firstMatch(clean);
+
+    if (match == null) return 'C';
+
+    final root = match.group(1)!;
+    final formatted = root.substring(0, 1).toUpperCase() +
+        (root.length > 1 ? root.substring(1) : '');
+
+    return _normalizePitch(formatted);
+  }
+
+  String _normalizePitch(String note) {
+    switch (note) {
+      case 'Db':
+        return 'C#';
+      case 'Eb':
+        return 'D#';
+      case 'Gb':
+        return 'F#';
+      case 'Ab':
+        return 'G#';
+      case 'Bb':
+        return 'A#';
+      default:
+        return note;
+    }
+  }
+
+  int? _noteIndex(String note) {
+    const notes = {
+      'C': 0,
+      'C#': 1,
+      'D': 2,
+      'D#': 3,
+      'E': 4,
+      'F': 5,
+      'F#': 6,
+      'G': 7,
+      'G#': 8,
+      'A': 9,
+      'A#': 10,
+      'B': 11,
+    };
+
+    return notes[_normalizePitch(note)];
+  }
+
+  String _noteName(int index) {
+    const notes = [
+      'C',
+      'C#',
+      'D',
+      'D#',
+      'E',
+      'F',
+      'F#',
+      'G',
+      'G#',
+      'A',
+      'A#',
+      'B',
+    ];
+
+    final fixed = ((index % 12) + 12) % 12;
+    return notes[fixed];
+  }
+
+  @override
+  bool shouldRepaint(covariant _StaffNotationPainter oldDelegate) {
+    return oldDelegate.colorScheme != colorScheme ||
+        oldDelegate.currentChord != currentChord ||
+        oldDelegate.nextChord != nextChord;
   }
 }
 
@@ -2241,6 +4739,7 @@ class _KeyboardPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final tones = _tonesFromChord(chord);
     final root = _rootFromChord(chord);
 
     final whitePaint = Paint()
@@ -2248,7 +4747,7 @@ class _KeyboardPainter extends CustomPainter {
       ..style = PaintingStyle.fill;
 
     final whiteBorderPaint = Paint()
-      ..color = Colors.black.withOpacity(0.85)
+      ..color = Colors.black.withValues(alpha: 0.85)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.4;
 
@@ -2257,12 +4756,16 @@ class _KeyboardPainter extends CustomPainter {
       ..style = PaintingStyle.fill;
 
     final blackBorderPaint = Paint()
-      ..color = Colors.white.withOpacity(0.85)
+      ..color = Colors.white.withValues(alpha: 0.85)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.0;
 
     final rootPaint = Paint()
       ..color = colorScheme.primary
+      ..style = PaintingStyle.fill;
+
+    final tonePaint = Paint()
+      ..color = colorScheme.secondary
       ..style = PaintingStyle.fill;
 
     final textPainter = TextPainter(
@@ -2295,9 +4798,15 @@ class _KeyboardPainter extends CustomPainter {
 
       if (_samePitch(note, root)) {
         canvas.drawCircle(
-          Offset(rect.center.dx, size.height * 0.72),
-          math.min(10, keyWidth * 0.18),
+          Offset(rect.center.dx, size.height * 0.70),
+          math.min(11, keyWidth * 0.19),
           rootPaint,
+        );
+      } else if (tones.any((tone) => _samePitch(tone, note))) {
+        canvas.drawCircle(
+          Offset(rect.center.dx, size.height * 0.70),
+          math.min(8, keyWidth * 0.15),
+          tonePaint,
         );
       }
 
@@ -2346,6 +4855,12 @@ class _KeyboardPainter extends CustomPainter {
           math.min(8, keyWidth * 0.15),
           rootPaint,
         );
+      } else if (tones.any((tone) => _samePitch(tone, note))) {
+        canvas.drawCircle(
+          Offset(rect.center.dx, rect.height * 0.58),
+          math.min(6, keyWidth * 0.12),
+          tonePaint,
+        );
       }
 
       textPainter.text = TextSpan(
@@ -2367,6 +4882,32 @@ class _KeyboardPainter extends CustomPainter {
     }
   }
 
+  Set<String> _tonesFromChord(String value) {
+    final root = _rootFromChord(value);
+    final rootIndex = _noteIndex(root);
+
+    if (rootIndex == null) {
+      return {'C', 'E', 'G'};
+    }
+
+    final lower = value.toLowerCase();
+    final minor = lower.contains('m') && !lower.contains('maj');
+
+    final intervals = <int>[
+      0,
+      minor ? 3 : 4,
+      7,
+    ];
+
+    if (lower.contains('7')) {
+      intervals.add(10);
+    }
+
+    return intervals.map((interval) {
+      return _noteName(rootIndex + interval);
+    }).toSet();
+  }
+
   String _rootFromChord(String value) {
     final clean = value
         .trim()
@@ -2385,8 +4926,10 @@ class _KeyboardPainter extends CustomPainter {
 
     final root = match.group(1)!;
 
-    return root.substring(0, 1).toUpperCase() +
-        (root.length > 1 ? root.substring(1) : '');
+    return _normalizePitch(
+      root.substring(0, 1).toUpperCase() +
+          (root.length > 1 ? root.substring(1) : ''),
+    );
   }
 
   bool _samePitch(String a, String b) {
@@ -2410,6 +4953,60 @@ class _KeyboardPainter extends CustomPainter {
     }
   }
 
+  int? _noteIndex(String note) {
+    final clean = _normalizePitch(note);
+
+    switch (clean) {
+      case 'C':
+        return 0;
+      case 'C#':
+        return 1;
+      case 'D':
+        return 2;
+      case 'D#':
+        return 3;
+      case 'E':
+        return 4;
+      case 'F':
+        return 5;
+      case 'F#':
+        return 6;
+      case 'G':
+        return 7;
+      case 'G#':
+        return 8;
+      case 'A':
+        return 9;
+      case 'A#':
+        return 10;
+      case 'B':
+        return 11;
+      default:
+        return null;
+    }
+  }
+
+  String _noteName(int index) {
+    const notes = [
+      'C',
+      'C#',
+      'D',
+      'D#',
+      'E',
+      'F',
+      'F#',
+      'G',
+      'G#',
+      'A',
+      'A#',
+      'B',
+    ];
+
+    final fixed = ((index % 12) + 12) % 12;
+
+    return notes[fixed];
+  }
+
   @override
   bool shouldRepaint(covariant _KeyboardPainter oldDelegate) {
     return oldDelegate.colorScheme != colorScheme || oldDelegate.chord != chord;
@@ -2419,381 +5016,697 @@ class _KeyboardPainter extends CustomPainter {
 class _GuitarChordDiagram extends StatelessWidget {
   const _GuitarChordDiagram({
     required this.chord,
+    required this.note,
+    required this.capo,
   });
 
   final String chord;
+  final String note;
+  final int capo;
 
-  static const Map<String, List<int>> _shapes = {
-    'C': [-1, 3, 2, 0, 1, 0],
-    'D': [-1, -1, 0, 2, 3, 2],
-    'E': [0, 2, 2, 1, 0, 0],
-    'F': [1, 3, 3, 2, 1, 1],
-    'G': [3, 2, 0, 0, 3, 3],
-    'A': [-1, 0, 2, 2, 2, 0],
-    'B': [-1, 2, 4, 4, 4, 2],
-    'C#': [-1, 4, 6, 6, 6, 4],
-    'Db': [-1, 4, 6, 6, 6, 4],
-    'Eb': [-1, 6, 8, 8, 8, 6],
-    'F#': [2, 4, 4, 3, 2, 2],
-    'Gb': [2, 4, 4, 3, 2, 2],
-    'Ab': [4, 6, 6, 5, 4, 4],
-    'Bb': [-1, 1, 3, 3, 3, 1],
-    'Am': [-1, 0, 2, 2, 1, 0],
-    'Bm': [-1, 2, 4, 4, 3, 2],
-    'Cm': [-1, 3, 5, 5, 4, 3],
-    'Dm': [-1, -1, 0, 2, 3, 1],
-    'Em': [0, 2, 2, 0, 0, 0],
-    'Fm': [1, 3, 3, 1, 1, 1],
-    'F#m': [2, 4, 4, 2, 2, 2],
-    'Gm': [3, 5, 5, 3, 3, 3],
-    'A#m': [-1, 1, 3, 3, 2, 1],
-    'Bbm': [-1, 1, 3, 3, 2, 1],
-    'C7': [-1, 3, 2, 3, 1, 0],
-    'D7': [-1, -1, 0, 2, 1, 2],
-    'E7': [0, 2, 0, 1, 0, 0],
-    'G7': [3, 2, 0, 0, 0, 1],
-    'A7': [-1, 0, 2, 0, 2, 0],
-    'B7': [-1, 2, 1, 2, 0, 2],
-    'Cmaj7': [-1, 3, 2, 0, 0, 0],
-    'Dmaj7': [-1, -1, 0, 2, 2, 2],
-    'Emaj7': [0, 2, 1, 1, 0, 0],
-    'Fmaj7': [-1, -1, 3, 2, 1, 0],
-    'Gmaj7': [3, 2, 0, 0, 0, 2],
-    'Amaj7': [-1, 0, 2, 1, 2, 0],
-    'Am7': [-1, 0, 2, 0, 1, 0],
-    'Bm7': [-1, 2, 4, 2, 3, 2],
-    'Cm7': [-1, 3, 5, 3, 4, 3],
-    'Dm7': [-1, -1, 0, 2, 1, 1],
-    'Em7': [0, 2, 0, 0, 0, 0],
-    'F#m7': [2, 4, 2, 2, 2, 2],
-    'Csus4': [-1, 3, 3, 0, 1, 1],
-    'Dsus4': [-1, -1, 0, 2, 3, 3],
-    'Esus4': [0, 2, 2, 2, 0, 0],
-    'Gsus4': [3, 3, 0, 0, 1, 3],
-    'Asus4': [-1, 0, 2, 2, 3, 0],
-    'Bsus4': [-1, 2, 4, 4, 5, 2],
-    'Csus2': [-1, 3, 0, 0, 1, 3],
-    'Dsus2': [-1, -1, 0, 2, 3, 0],
-    'Esus2': [0, 2, 4, 4, 0, 0],
-    'Gsus2': [3, 0, 0, 0, 3, 3],
-    'Asus2': [-1, 0, 2, 2, 0, 0],
-    'Cadd9': [-1, 3, 2, 0, 3, 3],
-    'Dadd9': [-1, -1, 0, 2, 3, 0],
-    'Eadd9': [0, 2, 4, 1, 0, 0],
-    'Gadd9': [3, 0, 0, 2, 0, 3],
-    'Aadd9': [-1, 0, 2, 2, 0, 0],
-    'D/F#': [2, 0, 0, 2, 3, 2],
-    'G/B': [-1, 2, 0, 0, 3, 3],
-    'C/E': [0, 3, 2, 0, 1, 0],
-    'A/C#': [-1, 4, 2, 2, 2, 0],
-    'F/A': [-1, 0, 3, 2, 1, 1],
-    'Am/G': [3, 0, 2, 2, 1, 0],
-    'C/G': [3, 3, 2, 0, 1, 0],
-    'E/G#': [4, 2, 2, 1, 0, 0],
-    'B/D#': [-1, 6, 4, 4, 4, 2],
-    'D/A': [-1, 0, 0, 2, 3, 2],
-    'G/D': [-1, -1, 0, 0, 3, 3],
-    'N.C.': [-1, -1, -1, -1, -1, -1],
-  };
+    static const Map<String, _GuitarChordShape> _shapes = {
+      // C family
+      'C': _GuitarChordShape(frets: [-1, 3, 2, 0, 1, 0]),
+      'Cm': _GuitarChordShape(frets: [-1, 3, 5, 5, 4, 3], baseFret: 3),
+      'C7': _GuitarChordShape(frets: [-1, 3, 2, 3, 1, 0]),
+      'Cm7': _GuitarChordShape(frets: [-1, 3, 5, 3, 4, 3], baseFret: 3),
+      'Cmaj7': _GuitarChordShape(frets: [-1, 3, 2, 0, 0, 0]),
+      'Csus2': _GuitarChordShape(frets: [-1, 3, 0, 0, 1, 3]),
+      'Csus4': _GuitarChordShape(frets: [-1, 3, 3, 0, 1, 1]),
+      'Cadd9': _GuitarChordShape(frets: [-1, 3, 2, 0, 3, 0]),
+      'C5': _GuitarChordShape(frets: [-1, 3, 5, 5, -1, -1], baseFret: 3),
+
+      'C#': _GuitarChordShape(frets: [-1, 4, 6, 6, 6, 4], baseFret: 4),
+      'C#m': _GuitarChordShape(frets: [-1, 4, 6, 6, 5, 4], baseFret: 4),
+      'C#7': _GuitarChordShape(frets: [-1, 4, 6, 4, 6, 4], baseFret: 4),
+      'C#m7': _GuitarChordShape(frets: [-1, 4, 6, 4, 5, 4], baseFret: 4),
+      'C#maj7': _GuitarChordShape(frets: [-1, 4, 6, 5, 6, 4], baseFret: 4),
+      'C#sus2': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
+      'C#sus4': _GuitarChordShape(frets: [-1, 4, 6, 6, 7, 4], baseFret: 4),
+      'C#add9': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
+      'C#5': _GuitarChordShape(frets: [-1, 4, 6, 6, -1, -1], baseFret: 4),
+
+      'Db': _GuitarChordShape(frets: [-1, 4, 6, 6, 6, 4], baseFret: 4),
+      'Dbm': _GuitarChordShape(frets: [-1, 4, 6, 6, 5, 4], baseFret: 4),
+      'Db7': _GuitarChordShape(frets: [-1, 4, 6, 4, 6, 4], baseFret: 4),
+      'Dbm7': _GuitarChordShape(frets: [-1, 4, 6, 4, 5, 4], baseFret: 4),
+      'Dbmaj7': _GuitarChordShape(frets: [-1, 4, 6, 5, 6, 4], baseFret: 4),
+      'Dbsus2': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
+      'Dbsus4': _GuitarChordShape(frets: [-1, 4, 6, 6, 7, 4], baseFret: 4),
+      'Dbadd9': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
+      'Db5': _GuitarChordShape(frets: [-1, 4, 6, 6, -1, -1], baseFret: 4),
+
+      // D family
+      'D': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 2]),
+      'Dm': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 1]),
+      'D7': _GuitarChordShape(frets: [-1, -1, 0, 2, 1, 2]),
+      'Dm7': _GuitarChordShape(frets: [-1, -1, 0, 2, 1, 1]),
+      'Dmaj7': _GuitarChordShape(frets: [-1, -1, 0, 2, 2, 2]),
+      'Dsus2': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 0]),
+      'Dsus4': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 3]),
+      'Dadd9': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 0]),
+      'D5': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, -1]),
+
+      'D#': _GuitarChordShape(frets: [-1, 6, 8, 8, 8, 6], baseFret: 6),
+      'D#m': _GuitarChordShape(frets: [-1, 6, 8, 8, 7, 6], baseFret: 6),
+      'D#7': _GuitarChordShape(frets: [-1, 6, 8, 6, 8, 6], baseFret: 6),
+      'D#m7': _GuitarChordShape(frets: [-1, 6, 8, 6, 7, 6], baseFret: 6),
+      'D#maj7': _GuitarChordShape(frets: [-1, 6, 8, 7, 8, 6], baseFret: 6),
+      'D#sus2': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
+      'D#sus4': _GuitarChordShape(frets: [-1, 6, 8, 8, 9, 6], baseFret: 6),
+      'D#add9': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
+      'D#5': _GuitarChordShape(frets: [-1, 6, 8, 8, -1, -1], baseFret: 6),
+
+      'Eb': _GuitarChordShape(frets: [-1, 6, 8, 8, 8, 6], baseFret: 6),
+      'Ebm': _GuitarChordShape(frets: [-1, 6, 8, 8, 7, 6], baseFret: 6),
+      'Eb7': _GuitarChordShape(frets: [-1, 6, 8, 6, 8, 6], baseFret: 6),
+      'Ebm7': _GuitarChordShape(frets: [-1, 6, 8, 6, 7, 6], baseFret: 6),
+      'Ebmaj7': _GuitarChordShape(frets: [-1, 6, 8, 7, 8, 6], baseFret: 6),
+      'Ebsus2': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
+      'Ebsus4': _GuitarChordShape(frets: [-1, 6, 8, 8, 9, 6], baseFret: 6),
+      'Ebadd9': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
+      'Eb5': _GuitarChordShape(frets: [-1, 6, 8, 8, -1, -1], baseFret: 6),
+
+      // E family
+      'E': _GuitarChordShape(frets: [0, 2, 2, 1, 0, 0]),
+      'Em': _GuitarChordShape(frets: [0, 2, 2, 0, 0, 0]),
+      'E7': _GuitarChordShape(frets: [0, 2, 0, 1, 0, 0]),
+      'Em7': _GuitarChordShape(frets: [0, 2, 2, 0, 3, 0]),
+      'Emaj7': _GuitarChordShape(frets: [0, 2, 1, 1, 0, 0]),
+      'Esus2': _GuitarChordShape(frets: [0, 2, 4, 4, 0, 0]),
+      'Esus4': _GuitarChordShape(frets: [0, 2, 2, 2, 0, 0]),
+      'Eadd9': _GuitarChordShape(frets: [0, 2, 2, 1, 0, 2]),
+      'E5': _GuitarChordShape(frets: [0, 2, 2, -1, -1, -1]),
+
+      // F family
+      'F': _GuitarChordShape(frets: [1, 3, 3, 2, 1, 1]),
+      'Fm': _GuitarChordShape(frets: [1, 3, 3, 1, 1, 1]),
+      'F7': _GuitarChordShape(frets: [1, 3, 1, 2, 1, 1]),
+      'Fm7': _GuitarChordShape(frets: [1, 3, 1, 1, 1, 1]),
+      'Fmaj7': _GuitarChordShape(frets: [-1, -1, 3, 2, 1, 0]),
+      'Fsus2': _GuitarChordShape(frets: [1, 3, 3, 0, 1, 1]),
+      'Fsus4': _GuitarChordShape(frets: [1, 3, 3, 3, 1, 1]),
+      'Fadd9': _GuitarChordShape(frets: [1, 3, 3, 2, 1, 3]),
+      'F5': _GuitarChordShape(frets: [1, 3, 3, -1, -1, -1]),
+
+      'F#': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 2], baseFret: 2),
+      'F#m': _GuitarChordShape(frets: [2, 4, 4, 2, 2, 2], baseFret: 2),
+      'F#7': _GuitarChordShape(frets: [2, 4, 2, 3, 2, 2], baseFret: 2),
+      'F#m7': _GuitarChordShape(frets: [2, 4, 2, 2, 2, 2], baseFret: 2),
+      'F#maj7': _GuitarChordShape(frets: [2, 4, 3, 3, 2, 2], baseFret: 2),
+      'F#sus2': _GuitarChordShape(frets: [2, 4, 4, 1, 2, 2], baseFret: 2),
+      'F#sus4': _GuitarChordShape(frets: [2, 4, 4, 4, 2, 2], baseFret: 2),
+      'F#add9': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 4], baseFret: 2),
+      'F#5': _GuitarChordShape(frets: [2, 4, 4, -1, -1, -1], baseFret: 2),
+
+      'Gb': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 2], baseFret: 2),
+      'Gbm': _GuitarChordShape(frets: [2, 4, 4, 2, 2, 2], baseFret: 2),
+      'Gb7': _GuitarChordShape(frets: [2, 4, 2, 3, 2, 2], baseFret: 2),
+      'Gbm7': _GuitarChordShape(frets: [2, 4, 2, 2, 2, 2], baseFret: 2),
+      'Gbmaj7': _GuitarChordShape(frets: [2, 4, 3, 3, 2, 2], baseFret: 2),
+      'Gbsus2': _GuitarChordShape(frets: [2, 4, 4, 1, 2, 2], baseFret: 2),
+      'Gbsus4': _GuitarChordShape(frets: [2, 4, 4, 4, 2, 2], baseFret: 2),
+      'Gbadd9': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 4], baseFret: 2),
+      'Gb5': _GuitarChordShape(frets: [2, 4, 4, -1, -1, -1], baseFret: 2),
+
+      // G family
+      'G': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 3]),
+      'Gm': _GuitarChordShape(frets: [3, 5, 5, 3, 3, 3], baseFret: 3),
+      'G7': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 1]),
+      'Gm7': _GuitarChordShape(frets: [3, 5, 3, 3, 3, 3], baseFret: 3),
+      'Gmaj7': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 2]),
+      'Gsus2': _GuitarChordShape(frets: [3, 0, 0, 0, 3, 3]),
+      'Gsus4': _GuitarChordShape(frets: [3, 3, 0, 0, 1, 3]),
+      'Gadd9': _GuitarChordShape(frets: [3, 2, 0, 2, 0, 3]),
+      'G5': _GuitarChordShape(frets: [3, 5, 5, -1, -1, -1], baseFret: 3),
+
+      'G#': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 4], baseFret: 4),
+      'G#m': _GuitarChordShape(frets: [4, 6, 6, 4, 4, 4], baseFret: 4),
+      'G#7': _GuitarChordShape(frets: [4, 6, 4, 5, 4, 4], baseFret: 4),
+      'G#m7': _GuitarChordShape(frets: [4, 6, 4, 4, 4, 4], baseFret: 4),
+      'G#maj7': _GuitarChordShape(frets: [4, 6, 5, 5, 4, 4], baseFret: 4),
+      'G#sus2': _GuitarChordShape(frets: [4, 6, 6, 3, 4, 4], baseFret: 4),
+      'G#sus4': _GuitarChordShape(frets: [4, 6, 6, 6, 4, 4], baseFret: 4),
+      'G#add9': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 6], baseFret: 4),
+      'G#5': _GuitarChordShape(frets: [4, 6, 6, -1, -1, -1], baseFret: 4),
+
+      'Ab': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 4], baseFret: 4),
+      'Abm': _GuitarChordShape(frets: [4, 6, 6, 4, 4, 4], baseFret: 4),
+      'Ab7': _GuitarChordShape(frets: [4, 6, 4, 5, 4, 4], baseFret: 4),
+      'Abm7': _GuitarChordShape(frets: [4, 6, 4, 4, 4, 4], baseFret: 4),
+      'Abmaj7': _GuitarChordShape(frets: [4, 6, 5, 5, 4, 4], baseFret: 4),
+      'Absus2': _GuitarChordShape(frets: [4, 6, 6, 3, 4, 4], baseFret: 4),
+      'Absus4': _GuitarChordShape(frets: [4, 6, 6, 6, 4, 4], baseFret: 4),
+      'Abadd9': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 6], baseFret: 4),
+      'Ab5': _GuitarChordShape(frets: [4, 6, 6, -1, -1, -1], baseFret: 4),
+
+      // A family
+      'A': _GuitarChordShape(frets: [-1, 0, 2, 2, 2, 0]),
+      'Am': _GuitarChordShape(frets: [-1, 0, 2, 2, 1, 0]),
+      'A7': _GuitarChordShape(frets: [-1, 0, 2, 0, 2, 0]),
+      'Am7': _GuitarChordShape(frets: [-1, 0, 2, 0, 1, 0]),
+      'Amaj7': _GuitarChordShape(frets: [-1, 0, 2, 1, 2, 0]),
+      'Asus2': _GuitarChordShape(frets: [-1, 0, 2, 2, 0, 0]),
+      'Asus4': _GuitarChordShape(frets: [-1, 0, 2, 2, 3, 0]),
+      'Aadd9': _GuitarChordShape(frets: [-1, 0, 2, 4, 2, 0]),
+      'A5': _GuitarChordShape(frets: [-1, 0, 2, 2, -1, -1]),
+
+      'A#': _GuitarChordShape(frets: [-1, 1, 3, 3, 3, 1], baseFret: 1),
+      'A#m': _GuitarChordShape(frets: [-1, 1, 3, 3, 2, 1], baseFret: 1),
+      'A#7': _GuitarChordShape(frets: [-1, 1, 3, 1, 3, 1], baseFret: 1),
+      'A#m7': _GuitarChordShape(frets: [-1, 1, 3, 1, 2, 1], baseFret: 1),
+      'A#maj7': _GuitarChordShape(frets: [-1, 1, 3, 2, 3, 1], baseFret: 1),
+      'A#sus2': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
+      'A#sus4': _GuitarChordShape(frets: [-1, 1, 3, 3, 4, 1], baseFret: 1),
+      'A#add9': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
+      'A#5': _GuitarChordShape(frets: [-1, 1, 3, 3, -1, -1], baseFret: 1),
+
+      'Bb': _GuitarChordShape(frets: [-1, 1, 3, 3, 3, 1], baseFret: 1),
+      'Bbm': _GuitarChordShape(frets: [-1, 1, 3, 3, 2, 1], baseFret: 1),
+      'Bb7': _GuitarChordShape(frets: [-1, 1, 3, 1, 3, 1], baseFret: 1),
+      'Bbm7': _GuitarChordShape(frets: [-1, 1, 3, 1, 2, 1], baseFret: 1),
+      'Bbmaj7': _GuitarChordShape(frets: [-1, 1, 3, 2, 3, 1], baseFret: 1),
+      'Bbsus2': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
+      'Bbsus4': _GuitarChordShape(frets: [-1, 1, 3, 3, 4, 1], baseFret: 1),
+      'Bbadd9': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
+      'Bb5': _GuitarChordShape(frets: [-1, 1, 3, 3, -1, -1], baseFret: 1),
+
+      // B family
+      'B': _GuitarChordShape(frets: [-1, 2, 4, 4, 4, 2], baseFret: 2),
+      'Bm': _GuitarChordShape(frets: [-1, 2, 4, 4, 3, 2], baseFret: 2),
+      'B7': _GuitarChordShape(frets: [-1, 2, 1, 2, 0, 2]),
+      'Bm7': _GuitarChordShape(frets: [-1, 2, 4, 2, 3, 2], baseFret: 2),
+      'Bmaj7': _GuitarChordShape(frets: [-1, 2, 4, 3, 4, 2], baseFret: 2),
+      'Bsus2': _GuitarChordShape(frets: [-1, 2, 4, 4, 2, 2], baseFret: 2),
+      'Bsus4': _GuitarChordShape(frets: [-1, 2, 4, 4, 5, 2], baseFret: 2),
+      'Badd9': _GuitarChordShape(frets: [-1, 2, 4, 4, 2, 2], baseFret: 2),
+      'B5': _GuitarChordShape(frets: [-1, 2, 4, 4, -1, -1], baseFret: 2),
+    };
 
   @override
   Widget build(BuildContext context) {
-    final cleanChord = _cleanChordName(chord);
-    final shape = _shapeFor(cleanChord);
+    final parsed = _parseChord(chord);
+    final shapeKey = _normalizedShapeKey(parsed.displayChord);
+    final fallbackKey = _fallbackShapeKey(parsed.displayChord);
+    final shape = _shapes[shapeKey] ?? _shapes[fallbackKey];
 
-    return CustomPaint(
-      painter: _GuitarChordDiagramPainter(
-        chord: cleanChord,
-        shape: shape,
-        colorScheme: Theme.of(context).colorScheme,
-      ),
-      child: const SizedBox.expand(),
+    return Column(
+      children: [
+        SizedBox(
+          height: 48,
+          child: Row(
+            children: [
+              const SizedBox(width: 54),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      parsed.displayChord,
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w900,
+                            fontSize: 24,
+                          ),
+                    ),
+                    if (parsed.bassNote != null)
+                      Text(
+                        'on ${parsed.bassNote}',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          height: 0.8,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              SizedBox(
+                width: 64,
+                child: Text(
+                  'Capo: $capo',
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (shape == null)
+          Expanded(
+            child: Center(
+              child: Text(
+                'No diagram for ${parsed.displayChord}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          )
+        else
+          Expanded(
+            child: CustomPaint(
+              painter: _GuitarChordDiagramPainter(
+                chord: shapeKey,
+                shape: shape,
+              ),
+              child: const SizedBox.expand(),
+            ),
+          ),
+      ],
     );
   }
 
-  List<int> _shapeFor(String chordName) {
-    if (_shapes.containsKey(chordName)) {
-      return _shapes[chordName]!;
-    }
-
-    final mainChord = chordName.split('/').first;
-
-    if (_shapes.containsKey(mainChord)) {
-      return _shapes[mainChord]!;
-    }
-
-    final match = RegExp(
-      r'^([A-G](?:#|b)?)(.*)$',
-      caseSensitive: false,
-    ).firstMatch(mainChord);
-
-    if (match == null) {
-      return _shapes['C']!;
-    }
-
-    final root = _normalizeRoot(match.group(1) ?? 'C');
-    final quality = (match.group(2) ?? '').toLowerCase();
-
-    final isMinor = quality.startsWith('m') && !quality.startsWith('maj');
-    final isMajor7 =
-        quality.contains('maj7') || quality.contains('m7+') || quality == '△7';
-    final isMinor7 = isMinor && quality.contains('7');
-    final isSeven = quality.contains('7');
-    final isSus2 = quality.contains('sus2');
-    final isSus4 = quality.contains('sus4') || quality == 'sus';
-    final isAdd9 = quality.contains('add9') || quality.contains('add2');
-
-    if (isSus2 && _shapes.containsKey('${root}sus2')) {
-      return _shapes['${root}sus2']!;
-    }
-
-    if (isSus4 && _shapes.containsKey('${root}sus4')) {
-      return _shapes['${root}sus4']!;
-    }
-
-    if (isAdd9 && _shapes.containsKey('${root}add9')) {
-      return _shapes['${root}add9']!;
-    }
-
-    if (isMajor7 && _shapes.containsKey('${root}maj7')) {
-      return _shapes['${root}maj7']!;
-    }
-
-    if (isMinor7 && _shapes.containsKey('${root}m7')) {
-      return _shapes['${root}m7']!;
-    }
-
-    if (isSeven && _shapes.containsKey('${root}7')) {
-      return _shapes['${root}7']!;
-    }
-
-    if (isMinor && _shapes.containsKey('${root}m')) {
-      return _shapes['${root}m']!;
-    }
-
-    return _shapes[root] ?? _shapes['C']!;
-  }
-
-  String _cleanChordName(String value) {
-    var trimmed = value
+  static _ParsedGuitarChord _parseChord(String value) {
+    final clean = value
         .trim()
         .replaceAll('{', '')
         .replaceAll('}', '')
         .replaceAll('♯', '#')
         .replaceAll('♭', 'b');
 
-    if (trimmed.isEmpty || trimmed == '—') {
-      return 'C';
-    }
+    final parts = clean.split('/');
+    final mainChord = parts.isEmpty || parts.first.trim().isEmpty
+        ? 'C'
+        : parts.first.trim();
 
-    if (RegExp(r'^N\.?C\.?$', caseSensitive: false).hasMatch(trimmed)) {
-      return 'N.C.';
-    }
+    final bassNote = parts.length > 1 && parts.last.trim().isNotEmpty
+        ? _normalizeRoot(parts.last.trim())
+        : null;
 
-    trimmed = trimmed.replaceAll(RegExp(r'\s+'), '');
-
-    final slashParts = trimmed.split('/');
-    final main = _cleanSingleChordPart(slashParts.first);
-
-    if (slashParts.length > 1) {
-      final bass = _normalizeRoot(slashParts[1]);
-      return '$main/$bass';
-    }
-
-    return main;
+    return _ParsedGuitarChord(
+      displayChord: _formatMainChord(mainChord),
+      bassNote: bassNote,
+    );
   }
 
-  String _cleanSingleChordPart(String value) {
+  static String _formatMainChord(String value) {
     final match = RegExp(
       r'^([A-Ga-g](?:#|b)?)(.*)$',
     ).firstMatch(value.trim());
 
-    if (match == null) {
-      return value.trim();
-    }
+    if (match == null) return value.trim().isEmpty ? 'C' : value.trim();
 
     final root = _normalizeRoot(match.group(1) ?? 'C');
-    var quality = match.group(2) ?? '';
+    final suffix = match.group(2) ?? '';
 
-    quality = quality.replaceFirst(
-      RegExp(r'^min', caseSensitive: false),
-      'm',
-    );
-
-    quality = quality.replaceFirst(
-      RegExp(r'^major', caseSensitive: false),
-      'maj',
-    );
-
-    quality = quality.replaceFirst(
-      RegExp(r'^M7$'),
-      'maj7',
-    );
-
-    return '$root$quality';
+    return '$root$suffix';
   }
 
-  String _normalizeRoot(String value) {
-    final clean = value.trim().replaceAll('♯', '#').replaceAll('♭', 'b');
+  static String _normalizedShapeKey(String value) {
+    final clean = value
+        .trim()
+        .replaceAll('{', '')
+        .replaceAll('}', '')
+        .replaceAll('♯', '#')
+        .replaceAll('♭', 'b')
+        .split('/')
+        .first;
+
+    final match = RegExp(
+      r'^([A-Ga-g](?:#|b)?)(.*)$',
+    ).firstMatch(clean);
+
+    if (match == null) return 'C';
+
+    final root = _normalizeRoot(match.group(1) ?? 'C');
+    final suffix = (match.group(2) ?? '').trim();
+
+    return '$root${_normalizeSuffix(suffix)}';
+  }
+
+  static String _fallbackShapeKey(String value) {
+    final clean = value
+        .trim()
+        .replaceAll('{', '')
+        .replaceAll('}', '')
+        .replaceAll('♯', '#')
+        .replaceAll('♭', 'b')
+        .split('/')
+        .first;
+
+    final match = RegExp(
+      r'^([A-Ga-g](?:#|b)?)(.*)$',
+    ).firstMatch(clean);
+
+    if (match == null) return 'C';
+
+    final root = _normalizeRoot(match.group(1) ?? 'C');
+    final suffix = (match.group(2) ?? '').toLowerCase().trim();
+
+    final minor = suffix.startsWith('m') && !suffix.startsWith('maj');
+
+    return '$root${minor ? 'm' : ''}';
+  }
+
+  static String _normalizeSuffix(String suffix) {
+    final clean = suffix
+        .trim()
+        .replaceAll(' ', '')
+        .replaceAll('Δ', 'maj')
+        .toLowerCase();
+
+    if (clean.isEmpty) return '';
+
+    if (clean == 'm' || clean == 'min' || clean == 'minor') return 'm';
+
+    if (clean == '7' || clean == 'dom7') return '7';
+
+    if (clean == 'm7' || clean == 'min7' || clean == 'minor7') {
+      return 'm7';
+    }
+
+    if (clean == 'maj7' || clean == 'ma7' || clean == 'm7+') {
+      return 'maj7';
+    }
+
+    if (clean == 'sus2') return 'sus2';
+    if (clean == 'sus' || clean == 'sus4') return 'sus4';
+
+    if (clean == 'add9' || clean == 'add2' || clean == '2') {
+      return 'add9';
+    }
+
+    if (clean == '5' || clean == 'power') return '5';
+
+    if (clean.startsWith('m') && clean.contains('7')) return 'm7';
+    if (clean.startsWith('maj')) return 'maj7';
+    if (clean.contains('sus2')) return 'sus2';
+    if (clean.contains('sus')) return 'sus4';
+    if (clean.contains('add9') || clean.contains('add2')) return 'add9';
+    if (clean.contains('7')) return '7';
+
+    return '';
+  }
+
+  static String _normalizeRoot(String value) {
+    final clean = value.trim();
 
     if (clean.isEmpty) return 'C';
 
-    final root = clean.substring(0, 1).toUpperCase();
-    final accidental = clean.length > 1 ? clean.substring(1) : '';
-
-    return '$root$accidental';
+    return clean.substring(0, 1).toUpperCase() +
+        (clean.length > 1 ? clean.substring(1) : '');
   }
+}
+
+class _ParsedGuitarChord {
+  const _ParsedGuitarChord({
+    required this.displayChord,
+    required this.bassNote,
+  });
+
+  final String displayChord;
+  final String? bassNote;
+}
+
+class _GuitarChordShape {
+  const _GuitarChordShape({
+    required this.frets,
+    this.baseFret = 1,
+  });
+
+  final List<int> frets;
+  final int baseFret;
 }
 
 class _GuitarChordDiagramPainter extends CustomPainter {
   const _GuitarChordDiagramPainter({
     required this.chord,
     required this.shape,
-    required this.colorScheme,
   });
 
   final String chord;
-  final List<int> shape;
-  final ColorScheme colorScheme;
+  final _GuitarChordShape shape;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final linePaint = Paint()
-      ..color = colorScheme.onSurface
-      ..strokeWidth = 1.7;
+    if (shape.frets.length != 6) return;
+
+    final boardWidth = math.min(size.width * 0.82, 290.0);
+    final boardHeight = size.height * 0.78;
+
+    final left = (size.width - boardWidth) / 2;
+    final right = left + boardWidth;
+    final top = size.height * 0.16;
+    final bottom = top + boardHeight;
+
+    final stringGap = boardHeight / 5;
+    final fretGap = boardWidth / 4;
+
+    final stringPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.78)
+      ..strokeWidth = 1.2;
+
+    final fretPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.62)
+      ..strokeWidth = 1.1;
 
     final dotPaint = Paint()
-      ..color = colorScheme.primary
+      ..color = const Color(0xFFFF6D24)
       ..style = PaintingStyle.fill;
 
-    final mutedTextStyle = TextStyle(
-      color: colorScheme.error,
-      fontSize: 12,
-      fontWeight: FontWeight.w900,
-    );
-
-    final openTextStyle = TextStyle(
-      color: colorScheme.onSurface,
-      fontSize: 13,
-      fontWeight: FontWeight.w900,
-    );
-
-    final fretTextStyle = TextStyle(
-      color: colorScheme.onSurfaceVariant,
-      fontSize: 11,
-      fontWeight: FontWeight.w800,
-    );
+    final dotBorderPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.90)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2;
 
     final textPainter = TextPainter(
       textDirection: TextDirection.ltr,
       textAlign: TextAlign.center,
     );
 
-    final positiveFrets = shape.where((fret) => fret > 0).toList();
-    final maxFret = positiveFrets.isEmpty ? 1 : positiveFrets.reduce(math.max);
-    final minFret = positiveFrets.isEmpty ? 1 : positiveFrets.reduce(math.min);
-    final baseFret = maxFret > 4 ? minFret : 1;
-
-    final left = size.width * 0.2;
-    final right = size.width * 0.82;
-    final top = size.height * 0.16;
-    final bottom = size.height * 0.88;
-
-    final stringGap = (right - left) / 5;
-    final fretGap = (bottom - top) / 4;
-
-    if (baseFret > 1) {
-      textPainter.text = TextSpan(
-        text: '$baseFret',
-        style: fretTextStyle,
-      );
-      textPainter.layout();
-      textPainter.paint(
-        canvas,
-        Offset(left - 28, top + fretGap * 0.35),
-      );
-    }
-
-    for (var stringIndex = 0; stringIndex < 6; stringIndex++) {
-      final x = left + stringGap * stringIndex;
-
-      canvas.drawLine(
-        Offset(x, top),
-        Offset(x, bottom),
-        linePaint,
-      );
-    }
-
-    for (var fret = 0; fret <= 4; fret++) {
-      final y = top + fretGap * fret;
+    for (var string = 0; string < 6; string++) {
+      final y = top + string * stringGap;
 
       canvas.drawLine(
         Offset(left, y),
         Offset(right, y),
-        linePaint,
+        stringPaint,
       );
     }
 
-    final nutPaint = Paint()
-      ..color = colorScheme.onSurface
-      ..strokeWidth = baseFret == 1 ? 4 : 2;
+    for (var fret = 0; fret <= 4; fret++) {
+      final x = left + fret * fretGap;
 
-    canvas.drawLine(
-      Offset(left, top),
-      Offset(right, top),
-      nutPaint,
-    );
+      canvas.drawLine(
+        Offset(x, top),
+        Offset(x, bottom),
+        fretPaint,
+      );
 
-    for (var stringIndex = 0; stringIndex < shape.length; stringIndex++) {
-      final fret = shape[stringIndex];
-      final x = left + stringGap * stringIndex;
-
-      if (fret == -1) {
+      if (fret < 4) {
         textPainter.text = TextSpan(
-          text: 'x',
-          style: mutedTextStyle,
+          text: '${shape.baseFret + fret}',
+          style: const TextStyle(
+            color: Colors.white70,
+            fontSize: 10,
+            fontWeight: FontWeight.w800,
+          ),
         );
         textPainter.layout();
         textPainter.paint(
           canvas,
-          Offset(x - textPainter.width / 2, top - 24),
+          Offset(
+            x + fretGap / 2 - textPainter.width / 2,
+            top - 18,
+          ),
+        );
+      }
+    }
+
+    for (var string = 0; string < 6; string++) {
+      final fret = shape.frets[string];
+      final y = top + string * stringGap;
+
+      if (fret == -1) {
+        _drawStringMark(
+          canvas: canvas,
+          center: Offset(left - 17, y),
+          text: '×',
+          color: Colors.white70,
         );
         continue;
       }
 
       if (fret == 0) {
-        textPainter.text = TextSpan(
-          text: 'o',
-          style: openTextStyle,
-        );
-        textPainter.layout();
-        textPainter.paint(
-          canvas,
-          Offset(x - textPainter.width / 2, top - 24),
+        _drawOpenCircle(
+          canvas: canvas,
+          center: Offset(left - 17, y),
         );
         continue;
       }
 
-      final visibleFret = fret - baseFret + 1;
+      final relativeFret = fret - shape.baseFret + 1;
 
-      if (visibleFret < 1 || visibleFret > 4) {
-        continue;
-      }
+      if (relativeFret < 1 || relativeFret > 4) continue;
 
-      final y = top + fretGap * (visibleFret - 0.5);
+      final x = left + (relativeFret - 0.5) * fretGap;
+      final radius = math.min(8.5, stringGap * 0.30);
 
       canvas.drawCircle(
         Offset(x, y),
-        math.min(8, stringGap * 0.22),
+        radius,
         dotPaint,
+      );
+
+      canvas.drawCircle(
+        Offset(x, y),
+        radius,
+        dotBorderPaint,
       );
     }
   }
 
+  void _drawOpenCircle({
+    required Canvas canvas,
+    required Offset center,
+  }) {
+    final paint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.85)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.4;
+
+    canvas.drawCircle(center, 4.1, paint);
+  }
+
+  void _drawStringMark({
+    required Canvas canvas,
+    required Offset center,
+    required String text,
+    required Color color,
+  }) {
+    final textPainter = TextPainter(
+      textDirection: TextDirection.ltr,
+      textAlign: TextAlign.center,
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: color,
+          fontSize: 13,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+    );
+
+    textPainter.layout();
+    textPainter.paint(
+      canvas,
+      Offset(
+        center.dx - textPainter.width / 2,
+        center.dy - textPainter.height / 2,
+      ),
+    );
+  }
+
   @override
   bool shouldRepaint(covariant _GuitarChordDiagramPainter oldDelegate) {
-    return oldDelegate.chord != chord ||
-        oldDelegate.shape != shape ||
-        oldDelegate.colorScheme != colorScheme;
+    return oldDelegate.chord != chord || oldDelegate.shape != shape;
+  }
+}
+
+String _transposeChord(String chord, int semitones) {
+  final clean = chord.trim();
+
+  if (clean.isEmpty || clean == '—') return chord;
+
+  return clean.split(RegExp(r'(\s+)')).map((part) {
+    if (part.trim().isEmpty) return part;
+    return _transposeChordToken(part, semitones);
+  }).join();
+}
+
+String _transposeChordToken(String token, int semitones) {
+  final match = RegExp(
+    r'^([A-Ga-g](?:#|b)?)([^/]*)(?:/([A-Ga-g](?:#|b)?))?$',
+  ).firstMatch(token.trim());
+
+  if (match == null) return token;
+
+  final root = match.group(1) ?? '';
+  final suffix = match.group(2) ?? '';
+  final bass = match.group(3);
+
+  final transposedRoot = _transposeNote(root, semitones);
+  final transposedBass = bass == null ? null : _transposeNote(bass, semitones);
+
+  return '$transposedRoot$suffix${transposedBass == null ? '' : '/$transposedBass'}';
+}
+
+String _transposeNote(String note, int semitones) {
+  final index = _noteIndex(note);
+
+  if (index == null) return note;
+
+  const notes = [
+    'C',
+    'C#',
+    'D',
+    'D#',
+    'E',
+    'F',
+    'F#',
+    'G',
+    'G#',
+    'A',
+    'A#',
+    'B',
+  ];
+
+  final next = ((index + semitones) % 12 + 12) % 12;
+
+  return notes[next];
+}
+
+int? _noteIndex(String note) {
+  final clean = note
+      .trim()
+      .replaceAll('♯', '#')
+      .replaceAll('♭', 'b')
+      .toLowerCase();
+
+  switch (clean) {
+    case 'c':
+      return 0;
+    case 'c#':
+    case 'db':
+      return 1;
+    case 'd':
+      return 2;
+    case 'd#':
+    case 'eb':
+      return 3;
+    case 'e':
+      return 4;
+    case 'f':
+      return 5;
+    case 'f#':
+    case 'gb':
+      return 6;
+    case 'g':
+      return 7;
+    case 'g#':
+    case 'ab':
+      return 8;
+    case 'a':
+      return 9;
+    case 'a#':
+    case 'bb':
+      return 10;
+    case 'b':
+      return 11;
+    default:
+      return null;
   }
 }

@@ -7,12 +7,11 @@ import 'package:provider/provider.dart';
 
 import '../core/app_store.dart';
 import '../core/chord_transposer.dart';
-import '../core/premium_controller.dart';
 import '../core/settings_controller.dart';
 import '../core/song_content_normalizer.dart';
 import '../core/song_key_memory.dart';
+import '../features/worship_guitar_assist/worship_guitar_assist_screen.dart';
 import '../models/song.dart';
-import '../widgets/premium_gate.dart';
 import '../widgets/zoomable_chord_sheet_view.dart';
 import 'qr_share_screen.dart';
 import 'song_editor_screen.dart';
@@ -167,9 +166,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     required String songUid,
     required String fallbackKey,
   }) async {
-    if (_loadingSavedKey) {
-      return;
-    }
+    if (_loadingSavedKey) return;
 
     _loadingSavedKey = true;
 
@@ -265,6 +262,23 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     });
   }
 
+  void _openWorshipGuitarAssist({
+    required BuildContext context,
+    required WorshipSong song,
+    required String targetKey,
+    required String displayedContent,
+  }) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => WorshipGuitarAssistScreen(
+          song: song,
+          targetKey: targetKey,
+          displayedContent: displayedContent,
+        ),
+      ),
+    );
+  }
+
   void _openVideoPractice({
     required BuildContext context,
     required WorshipSong song,
@@ -323,11 +337,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         );
 
         final updatedSong = song.copyWith(
-          content: SongContentNormalizer.normalize(
-            updatedContent,
-            songTitle: song.title,
-            artist: song.artist,
-          ),
+          content: SongContentNormalizer.normalize(updatedContent),
           updatedAt: DateTime.now(),
         );
 
@@ -421,20 +431,17 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
       fallbackKey: widget.initialKey ?? song.originalKey,
     );
 
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _ensureAudio(song.audioPath),
-    );
+    if (_loadedPath != song.audioPath) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _ensureAudio(song.audioPath),
+      );
+    }
 
     final displayTitle = SongContentNormalizer.cleanTitle(song.title);
     final targetKey = _targetKey ?? widget.initialKey ?? song.originalKey;
     final fontSize = _fontSizeFrom(settings);
 
-    final normalizedContent = SongContentNormalizer.normalize(
-      song.content,
-      songTitle: song.title,
-      artist: song.artist,
-    );
-
+    final normalizedContent = SongContentNormalizer.normalize(song.content);
     final savedYoutubeUrl = _extractYoutubeUrl(normalizedContent);
     final lyricsOnlyContent = _removeYoutubeUrlLine(normalizedContent);
 
@@ -463,7 +470,28 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
           ? null
           : AppBar(
               titleSpacing: 0,
-              title: const SizedBox.shrink(),
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    displayTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  Text(
+                    song.artist.trim().isEmpty
+                        ? 'Key $targetKey'
+                        : '${song.artist} • Key $targetKey',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall,
+                  ),
+                ],
+              ),
               actions: _buildTopActions(
                 context: context,
                 song: song,
@@ -474,60 +502,61 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                 savedYoutubeUrl: savedYoutubeUrl,
               ),
             ),
-      body: Column(
-        children: [
-          if (_focusMode)
-            _buildFocusTopBar(
+      body: SafeArea(
+        child: Column(
+          children: [
+            if (_focusMode)
+              _buildFocusTopBar(
+                context: context,
+                song: song,
+                title: displayTitle,
+                targetKey: targetKey,
+                displayedContent: displayedContent,
+                chordsOnlyContent: chordsOnlyContent,
+                settings: settings,
+                savedYoutubeUrl: savedYoutubeUrl,
+              ),
+            _buildSongHeader(
               context: context,
               song: song,
               title: displayTitle,
               targetKey: targetKey,
-              displayedContent: displayedContent,
-              chordsOnlyContent: chordsOnlyContent,
-              settings: settings,
-              savedYoutubeUrl: savedYoutubeUrl,
             ),
-          _buildSongHeader(
-            context: context,
-            song: song,
-            title: displayTitle,
-            targetKey: targetKey,
-          ),
-          if (_showAudioPanel) _buildAudioPanel(context),
-          if (_showKeyPanel)
-            _buildKeyPanel(
-              context: context,
-              song: song,
-              targetKey: targetKey,
-              notes: notes,
-              settings: settings,
-            ),
-          if (_showFontPanel)
-            _buildFontPanel(
-              context: context,
-              settings: settings,
-              fontSize: fontSize,
-            ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-            child: _buildViewSelector(),
-          ),
-          Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 100),
-              child: _buildSelectedView(
+            if (_showAudioPanel) _buildAudioPanel(context),
+            if (_showKeyPanel)
+              _buildKeyPanel(
                 context: context,
-                displayedContent: displayedContent,
-                chordsOnlyContent: chordsOnlyContent,
-                settings: settings,
+                song: song,
                 targetKey: targetKey,
-                keyChords: keyChords,
-                progressionContent: progressionContent,
+                notes: notes,
+              ),
+            if (_showFontPanel)
+              _buildFontPanel(
+                context: context,
+                settings: settings,
                 fontSize: fontSize,
               ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+              child: _buildViewSelector(),
             ),
-          ),
-        ],
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 100),
+                child: _buildSelectedView(
+                  context: context,
+                  displayedContent: displayedContent,
+                  chordsOnlyContent: chordsOnlyContent,
+                  settings: settings,
+                  targetKey: targetKey,
+                  keyChords: keyChords,
+                  progressionContent: progressionContent,
+                  fontSize: fontSize,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -544,6 +573,18 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     final hasAudio = (song.audioPath ?? '').trim().isNotEmpty;
 
     return [
+      _toolbarIcon(
+        tooltip: 'Worship Guitar Assist',
+        icon: Icons.auto_awesome,
+        onPressed: () {
+          _openWorshipGuitarAssist(
+            context: context,
+            song: song,
+            targetKey: targetKey,
+            displayedContent: displayedContent,
+          );
+        },
+      ),
       _toolbarIcon(
         tooltip: 'MP3 / Audio',
         selected: _showAudioPanel,
@@ -567,14 +608,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         icon: savedYoutubeUrl == null
             ? Icons.smart_display_outlined
             : Icons.smart_display,
-        onPressed: () async {
-          final allowed = await PremiumGate.requirePremium(
-            context,
-            feature: PremiumFeature.youtubePractice,
-          );
-
-          if (!allowed || !context.mounted) return;
-
+        onPressed: () {
           _openYoutubePractice(
             context: context,
             song: song,
@@ -589,14 +623,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
       _toolbarIcon(
         tooltip: 'Practice recording',
         icon: Icons.videocam_outlined,
-        onPressed: () async {
-          final allowed = await PremiumGate.requirePremium(
-            context,
-            feature: PremiumFeature.videoPractice,
-          );
-
-          if (!allowed || !context.mounted) return;
-
+        onPressed: () {
           _openVideoPractice(
             context: context,
             song: song,
@@ -616,32 +643,26 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         },
       ),
       _toolbarIcon(
-        tooltip: _focusMode ? 'Exit fullscreen' : 'Fullscreen',
+        tooltip: _focusMode ? 'Exit focus' : 'Focus mode',
         icon: _focusMode ? Icons.fullscreen_exit : Icons.fullscreen,
         onPressed: () {
           setState(() {
             _focusMode = !_focusMode;
-
-            if (_focusMode) {
-              _showAudioPanel = false;
-              _showKeyPanel = false;
-              _showFontPanel = false;
-            }
           });
         },
       ),
       PopupMenuButton<String>(
-        tooltip: 'More',
-        icon: const Icon(Icons.more_vert),
         onSelected: (value) async {
-          if (value == 'qr') {
-            final allowed = await PremiumGate.requirePremium(
-              context,
-              feature: PremiumFeature.qrShare,
+          if (value == 'assist') {
+            _openWorshipGuitarAssist(
+              context: context,
+              song: song,
+              targetKey: targetKey,
+              displayedContent: displayedContent,
             );
+          }
 
-            if (!allowed || !context.mounted) return;
-
+          if (value == 'qr') {
             Navigator.of(context).push(
               MaterialPageRoute(
                 builder: (_) => QrShareScreen(song: song),
@@ -666,23 +687,32 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         },
         itemBuilder: (_) => const [
           PopupMenuItem(
+            value: 'assist',
+            child: Row(
+              children: [
+                Icon(Icons.auto_awesome),
+                SizedBox(width: 12),
+                Text('Worship Guitar Assist'),
+              ],
+            ),
+          ),
+          PopupMenuItem(
             value: 'qr',
             child: Row(
               children: [
                 Icon(Icons.qr_code_2),
                 SizedBox(width: 12),
-                Text('Share QR / Barcode'),
+                Text('Share song QR'),
               ],
             ),
           ),
-          PopupMenuDivider(),
           PopupMenuItem(
             value: 'edit',
             child: Row(
               children: [
                 Icon(Icons.edit_outlined),
                 SizedBox(width: 12),
-                Text('Edit Song'),
+                Text('Edit song'),
               ],
             ),
           ),
@@ -692,7 +722,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
               children: [
                 Icon(Icons.delete_outline),
                 SizedBox(width: 12),
-                Text('Delete Song'),
+                Text('Delete song'),
               ],
             ),
           ),
@@ -709,15 +739,14 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
   }) {
     return IconButton(
       tooltip: tooltip,
-      visualDensity: VisualDensity.compact,
-      padding: EdgeInsets.zero,
-      constraints: const BoxConstraints.tightFor(
-        width: 34,
-        height: 48,
-      ),
-      color: selected ? Theme.of(context).colorScheme.primary : null,
       onPressed: onPressed,
       icon: Icon(icon),
+      style: selected
+          ? IconButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+              foregroundColor: Theme.of(context).colorScheme.onPrimaryContainer,
+            )
+          : null,
     );
   }
 
@@ -731,43 +760,43 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     required SettingsController settings,
     required String? savedYoutubeUrl,
   }) {
-    return SafeArea(
-      bottom: false,
-      child: Material(
-        color: Theme.of(context).colorScheme.surface,
-        elevation: 2,
-        child: Row(
-          children: [
-            IconButton(
-              tooltip: 'Exit fullscreen',
-              onPressed: () {
-                setState(() {
-                  _focusMode = false;
-                });
-              },
-              icon: const Icon(Icons.fullscreen_exit),
+    return Material(
+      elevation: 2,
+      color: Theme.of(context).colorScheme.surface,
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: 'Exit focus',
+            onPressed: () {
+              setState(() {
+                _focusMode = false;
+              });
+            },
+            icon: const Icon(Icons.fullscreen_exit),
+          ),
+          Expanded(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w900,
+                  ),
             ),
-            Expanded(
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w900,
-                    ),
-              ),
-            ),
-            ..._buildTopActions(
-              context: context,
-              song: song,
-              targetKey: targetKey,
-              displayedContent: displayedContent,
-              chordsOnlyContent: chordsOnlyContent,
-              settings: settings,
-              savedYoutubeUrl: savedYoutubeUrl,
-            ),
-          ],
-        ),
+          ),
+          IconButton(
+            tooltip: 'Worship Guitar Assist',
+            onPressed: () {
+              _openWorshipGuitarAssist(
+                context: context,
+                song: song,
+                targetKey: targetKey,
+                displayedContent: displayedContent,
+              );
+            },
+            icon: const Icon(Icons.auto_awesome),
+          ),
+        ],
       ),
     );
   }
@@ -778,18 +807,20 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     required String title,
     required String targetKey,
   }) {
-    return Material(
-      color: Theme.of(context).colorScheme.surface,
+    return Card(
+      margin: const EdgeInsets.fromLTRB(10, 8, 10, 4),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
         child: Row(
           children: [
             CircleAvatar(
               child: Text(
                 targetKey,
+                maxLines: 1,
+                overflow: TextOverflow.clip,
                 style: const TextStyle(
-                  fontSize: 13,
                   fontWeight: FontWeight.w900,
+                  fontSize: 12,
                 ),
               ),
             ),
@@ -802,22 +833,42 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                     title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
                           fontWeight: FontWeight.w900,
                         ),
                   ),
                   Text(
                     [
                       if (song.artist.trim().isNotEmpty) song.artist.trim(),
-                      'Live key: $targetKey',
-                      'Original: ${song.originalKey}',
+                      'Original ${song.originalKey}',
+                      '${song.bpm} BPM',
+                      song.timeSignature,
                     ].join(' • '),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.labelMedium,
+                    style: Theme.of(context).textTheme.labelSmall,
                   ),
                 ],
               ),
+            ),
+            FilledButton.tonalIcon(
+              onPressed: () {
+                _openWorshipGuitarAssist(
+                  context: context,
+                  song: song,
+                  targetKey: targetKey,
+                  displayedContent: ChordTransposer.transposeText(
+                    _removeYoutubeUrlLine(
+                      SongContentNormalizer.normalize(song.content),
+                    ),
+                    fromKey: song.originalKey,
+                    toKey: targetKey,
+                    preferFlats: context.read<SettingsController>().preferFlats,
+                  ),
+                );
+              },
+              icon: const Icon(Icons.auto_awesome, size: 18),
+              label: const Text('Assist'),
             ),
           ],
         ),
@@ -826,203 +877,12 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
   }
 
   Widget _buildAudioPanel(BuildContext context) {
-    final hasAudio = (_loadedPath ?? '').trim().isNotEmpty;
-
     return Card(
-      margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      margin: const EdgeInsets.fromLTRB(10, 4, 10, 6),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
-        child: Column(
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.audio_file),
-                const SizedBox(width: 8),
-                const Expanded(
-                  child: Text(
-                    'Practice MP3 / Audio',
-                    style: TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Close audio',
-                  onPressed: () {
-                    setState(() {
-                      _showAudioPanel = false;
-                    });
-                  },
-                  icon: const Icon(Icons.close),
-                ),
-              ],
-            ),
-            if (_audioError != null)
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Text(
-                  _audioError!,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.error,
-                  ),
-                ),
-              )
-            else if (!hasAudio)
-              const Padding(
-                padding: EdgeInsets.fromLTRB(12, 4, 12, 8),
-                child: Text(
-                  'No attached MP3/audio for this song. Attach MP3/audio in Edit Song first.',
-                  textAlign: TextAlign.center,
-                ),
-              )
-            else
-              _buildAudioPlayer(context),
-          ],
-        ),
+        padding: const EdgeInsets.all(10),
+        child: _buildAudioPlayer(context),
       ),
-    );
-  }
-
-  Widget _buildAudioPlayer(BuildContext context) {
-    final maxMs = _duration.inMilliseconds <= 0
-        ? 1.0
-        : _duration.inMilliseconds.toDouble();
-
-    final positionMs =
-        _position.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
-
-    return Column(
-      children: [
-        LinearProgressIndicator(
-          value: _duration.inMilliseconds <= 0
-              ? 0
-              : (_position.inMilliseconds / _duration.inMilliseconds)
-                  .clamp(0.0, 1.0),
-        ),
-        const SizedBox(height: 8),
-        Text('${_format(_position)} / ${_format(_duration)}'),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            IconButton.filled(
-              onPressed: () async {
-                if (_playing) {
-                  await _player.pause();
-                  return;
-                }
-
-                if (_player.processingState == ProcessingState.completed) {
-                  await _player.seek(Duration.zero);
-                }
-
-                await _player.play();
-              },
-              icon: Icon(
-                _playing ? Icons.pause : Icons.play_arrow,
-              ),
-            ),
-            Expanded(
-              child: Slider(
-                min: 0,
-                max: maxMs,
-                value: positionMs,
-                onChanged: (value) {
-                  _player.seek(
-                    Duration(milliseconds: value.round()),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          alignment: WrapAlignment.center,
-          children: [
-            PopupMenuButton<double>(
-              tooltip: 'Playback speed',
-              onSelected: (speed) {
-                _player.setSpeed(speed);
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 0.5, child: Text('0.5× speed')),
-                PopupMenuItem(value: 0.75, child: Text('0.75× speed')),
-                PopupMenuItem(value: 1.0, child: Text('1.0× speed')),
-                PopupMenuItem(value: 1.25, child: Text('1.25× speed')),
-                PopupMenuItem(value: 1.5, child: Text('1.5× speed')),
-              ],
-              child: const Chip(
-                avatar: Icon(Icons.speed, size: 18),
-                label: Text('Speed'),
-              ),
-            ),
-            FilterChip(
-              selected: _loopTrack,
-              onSelected: (value) async {
-                setState(() {
-                  _loopTrack = value;
-                });
-
-                await _player.setLoopMode(
-                  value ? LoopMode.one : LoopMode.off,
-                );
-              },
-              avatar: const Icon(Icons.repeat, size: 18),
-              label: const Text('Loop'),
-            ),
-            ActionChip(
-              avatar: const Icon(Icons.first_page, size: 18),
-              label: Text(_loopA == null ? 'Set A' : 'A ${_format(_loopA!)}'),
-              onPressed: () {
-                setState(() {
-                  _loopA = _position;
-
-                  if (_loopB != null && _loopB! <= _position) {
-                    _loopB = null;
-                    _abLoopEnabled = false;
-                  }
-                });
-              },
-            ),
-            ActionChip(
-              avatar: const Icon(Icons.last_page, size: 18),
-              label: Text(_loopB == null ? 'Set B' : 'B ${_format(_loopB!)}'),
-              onPressed: () {
-                if (_loopA == null || _position <= _loopA!) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text(
-                        'Set point A first, then move forward and set point B.',
-                      ),
-                    ),
-                  );
-                  return;
-                }
-
-                setState(() {
-                  _loopB = _position;
-                });
-              },
-            ),
-            FilterChip(
-              selected: _abLoopEnabled,
-              onSelected: _loopA != null && _loopB != null
-                  ? (value) {
-                      setState(() {
-                        _abLoopEnabled = value;
-                      });
-
-                      if (value) {
-                        _player.seek(_loopA!);
-                      }
-                    }
-                  : null,
-              avatar: const Icon(Icons.repeat_one, size: 18),
-              label: const Text('A–B'),
-            ),
-          ],
-        ),
-      ],
     );
   }
 
@@ -1031,13 +891,12 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     required WorshipSong song,
     required String targetKey,
     required List<String> notes,
-    required SettingsController settings,
   }) {
     final currentIndex = _safeNoteIndex(targetKey, notes);
     final safeValue = notes[currentIndex];
 
     return Card(
-      margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      margin: const EdgeInsets.fromLTRB(10, 4, 10, 6),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
         child: Column(
@@ -1135,12 +994,6 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                     );
                   },
                 ),
-                FilterChip(
-                  selected: settings.preferFlats,
-                  avatar: const Icon(Icons.music_note, size: 18),
-                  label: const Text('Prefer flats'),
-                  onSelected: settings.setPreferFlats,
-                ),
               ],
             ),
           ],
@@ -1154,19 +1007,19 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     required SettingsController settings,
     required double fontSize,
   }) {
-    const colorChoices = <Color>[
-      Color(0xFF8B5CF6),
-      Color(0xFF60A5FA),
-      Color(0xFF22C55E),
-      Color(0xFFF59E0B),
-      Color(0xFFEF4444),
-      Color(0xFFEC4899),
-      Color(0xFF14B8A6),
-      Color(0xFFFFFFFF),
+    final colorChoices = <Color>[
+      Colors.blue,
+      Colors.green,
+      Colors.orange,
+      Colors.red,
+      Colors.purple,
+      Colors.teal,
+      Colors.black,
+      Colors.white,
     ];
 
     return Card(
-      margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      margin: const EdgeInsets.fromLTRB(10, 4, 10, 6),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
         child: Column(
@@ -1177,18 +1030,12 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Font size: ${fontSize.round()}px',
+                    'Font size: ${fontSize.round()}',
                     style: Theme.of(context).textTheme.titleSmall,
                   ),
                 ),
-                TextButton(
-                  onPressed: () {
-                    _setSongFontSize(SettingsController.defaultFontSize);
-                  },
-                  child: const Text('Reset'),
-                ),
                 IconButton(
-                  tooltip: 'Close font',
+                  tooltip: 'Close font settings',
                   onPressed: () {
                     setState(() {
                       _showFontPanel = false;
@@ -1263,8 +1110,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
               spacing: 10,
               runSpacing: 10,
               children: colorChoices.map((color) {
-                final selected =
-                    settings.chordColor.toARGB32() == color.toARGB32();
+                final selected = settings.chordColor == color;
 
                 return InkWell(
                   borderRadius: BorderRadius.circular(999),
@@ -1419,10 +1265,6 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         return ZoomableChordSheetView(
           content: displayedContent,
           fontSize: fontSize,
-          minFontSize: _minFontSize,
-          maxFontSize: _maxFontSize,
-          showControls: false,
-          onFontSizeChanged: _setSongFontSize,
           chordColor: settings.chordColor,
         );
 
@@ -1439,10 +1281,6 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         return ZoomableChordSheetView(
           content: chordsOnlyContent,
           fontSize: fontSize,
-          minFontSize: _minFontSize,
-          maxFontSize: _maxFontSize,
-          showControls: false,
-          onFontSizeChanged: _setSongFontSize,
           chordColor: settings.chordColor,
         );
 
@@ -1513,21 +1351,172 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     );
   }
 
+  Widget _buildAudioPlayer(BuildContext context) {
+    if (_audioError != null) {
+      return Card(
+        color: Theme.of(context).colorScheme.errorContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Text(_audioError!),
+        ),
+      );
+    }
+
+    if (_loadedPath == null || _loadedPath!.trim().isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.all(12),
+        child: Text('No MP3/audio attached to this song.'),
+      );
+    }
+
+    final maxMs = _duration.inMilliseconds <= 0
+        ? 1.0
+        : _duration.inMilliseconds.toDouble();
+
+    final positionMs =
+        _position.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
+
+    return Column(
+      children: [
+        Row(
+          children: [
+            IconButton.filled(
+              onPressed: () async {
+                if (_playing) {
+                  await _player.pause();
+                  return;
+                }
+
+                if (_player.processingState == ProcessingState.completed) {
+                  await _player.seek(Duration.zero);
+                }
+
+                await _player.play();
+              },
+              icon: Icon(
+                _playing ? Icons.pause : Icons.play_arrow,
+              ),
+            ),
+            Expanded(
+              child: Slider(
+                min: 0,
+                max: maxMs,
+                value: positionMs,
+                onChanged: (value) {
+                  _player.seek(
+                    Duration(milliseconds: value.round()),
+                  );
+                },
+              ),
+            ),
+            Text('${_format(_position)} / ${_format(_duration)}'),
+          ],
+        ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            PopupMenuButton<double>(
+              tooltip: 'Playback speed',
+              onSelected: (speed) {
+                _player.setSpeed(speed);
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 0.5, child: Text('0.5× speed')),
+                PopupMenuItem(value: 0.75, child: Text('0.75× speed')),
+                PopupMenuItem(value: 1.0, child: Text('1.0× speed')),
+                PopupMenuItem(value: 1.25, child: Text('1.25× speed')),
+                PopupMenuItem(value: 1.5, child: Text('1.5× speed')),
+              ],
+              child: const Chip(
+                avatar: Icon(Icons.speed, size: 18),
+                label: Text('Speed'),
+              ),
+            ),
+            FilterChip(
+              selected: _loopTrack,
+              onSelected: (value) async {
+                setState(() {
+                  _loopTrack = value;
+                });
+
+                await _player.setLoopMode(
+                  value ? LoopMode.one : LoopMode.off,
+                );
+              },
+              avatar: const Icon(Icons.repeat, size: 18),
+              label: const Text('Loop'),
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.first_page, size: 18),
+              label: Text(_loopA == null ? 'Set A' : 'A ${_format(_loopA!)}'),
+              onPressed: () {
+                setState(() {
+                  _loopA = _position;
+
+                  if (_loopB != null && _loopB! <= _position) {
+                    _loopB = null;
+                    _abLoopEnabled = false;
+                  }
+                });
+              },
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.last_page, size: 18),
+              label: Text(_loopB == null ? 'Set B' : 'B ${_format(_loopB!)}'),
+              onPressed: () {
+                if (_loopA == null || _position <= _loopA!) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'Set point A first, then move forward and set point B.',
+                      ),
+                    ),
+                  );
+                  return;
+                }
+
+                setState(() {
+                  _loopB = _position;
+                });
+              },
+            ),
+            FilterChip(
+              selected: _abLoopEnabled,
+              onSelected: _loopA != null && _loopB != null
+                  ? (value) {
+                      setState(() {
+                        _abLoopEnabled = value;
+                      });
+
+                      if (value) {
+                        _player.seek(_loopA!);
+                      }
+                    }
+                  : null,
+              avatar: const Icon(Icons.repeat_one, size: 18),
+              label: const Text('A–B'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
   String? _extractYoutubeUrl(String content) {
-    final pattern = RegExp(
+    final match = RegExp(
       r'^\s*@youtube\s*:\s*(\S+)\s*$',
       caseSensitive: false,
       multiLine: true,
-    );
-
-    final match = pattern.firstMatch(content);
+    ).firstMatch(content);
 
     return match?.group(1)?.trim();
   }
 
   String _removeYoutubeUrlLine(String content) {
     final pattern = RegExp(
-      r'^\s*@youtube\s*:\s*\S+\s*\n?',
+      r'^\s*@youtube\s*:\s*\S+\s*$',
       caseSensitive: false,
       multiLine: true,
     );
@@ -1639,15 +1628,13 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     var currentSection = 'Progression';
 
     void saveSection() {
-      if (sectionLines.isEmpty) {
-        return;
-      }
+      if (sectionLines.isEmpty) return;
 
       if (result.isNotEmpty) {
         result.add('');
       }
 
-      result.add(currentSection.toUpperCase());
+      result.add('$currentSection:');
       result.addAll(sectionLines);
       sectionLines.clear();
     }
@@ -1670,22 +1657,8 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
           .where((chord) => chord.isNotEmpty)
           .toList();
 
-      if (chords.isEmpty) {
-        continue;
-      }
-
-      final cleanedChords = <String>[];
-
-      for (final chord in chords) {
-        if (cleanedChords.isEmpty || cleanedChords.last != chord) {
-          cleanedChords.add(chord);
-        }
-      }
-
-      final chordLine = cleanedChords.join('  ');
-
-      if (chordLine.isNotEmpty && !sectionLines.contains(chordLine)) {
-        sectionLines.add(chordLine);
+      if (chords.isNotEmpty) {
+        sectionLines.add(chords.join('  '));
       }
     }
 
@@ -1695,28 +1668,28 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
   }
 
   int _safeNoteIndex(String key, List<String> notes) {
-    final directIndex = notes.indexOf(key);
+    final exactIndex = notes.indexWhere(
+      (note) => note.toLowerCase() == key.toLowerCase(),
+    );
 
-    if (directIndex >= 0) {
-      return directIndex;
-    }
+    if (exactIndex >= 0) return exactIndex;
 
-    final transposerIndex = ChordTransposer.noteIndex(key);
+    final chromaticIndex = ChordTransposer.noteIndex(key);
 
-    if (transposerIndex >= 0 && transposerIndex < notes.length) {
-      return transposerIndex;
+    if (chromaticIndex >= 0 && chromaticIndex < notes.length) {
+      return chromaticIndex;
     }
 
     return 0;
   }
 
   String _format(Duration duration) {
-    final totalHours = duration.inHours;
+    final hours = duration.inHours;
     final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
     final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
 
-    if (totalHours > 0) {
-      return '${totalHours.toString().padLeft(2, '0')}:$minutes:$seconds';
+    if (hours > 0) {
+      return '${hours.toString().padLeft(2, '0')}:$minutes:$seconds';
     }
 
     return '$minutes:$seconds';
@@ -1747,27 +1720,24 @@ class _YoutubeUrlDialog extends StatefulWidget {
 }
 
 class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
-  final TextEditingController _controller = TextEditingController();
-
+  final TextEditingController _urlController = TextEditingController();
   bool _saveToSong = true;
 
   @override
   void dispose() {
-    _controller.dispose();
+    _urlController.dispose();
     super.dispose();
   }
 
-  void _open() {
-    final value = _controller.text.trim();
+  void _submit() {
+    final url = _urlController.text.trim();
 
-    if (value.isEmpty) {
-      return;
-    }
+    if (url.isEmpty) return;
 
     Navigator.pop(
       context,
       _YoutubeUrlResult(
-        url: value,
+        url: url,
         saveToSong: _saveToSong,
       ),
     );
@@ -1775,54 +1745,45 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final searchText = [
-      widget.songTitle,
-      if (widget.artist.trim().isNotEmpty) widget.artist,
-      'worship lyrics chords',
-    ].join(' ');
+    final title = widget.artist.trim().isEmpty
+        ? widget.songTitle
+        : '${widget.songTitle} - ${widget.artist}';
 
     return AlertDialog(
-      title: const Text('YouTube Practice Video'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _controller,
-              autofocus: true,
-              keyboardType: TextInputType.url,
-              textInputAction: TextInputAction.go,
-              onSubmitted: (_) => _open(),
-              decoration: const InputDecoration(
-                labelText: 'YouTube URL',
-                hintText: 'https://www.youtube.com/watch?v=...',
-                prefixIcon: Icon(Icons.smart_display_outlined),
-              ),
+      title: const Text('YouTube Practice Link'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _urlController,
+            autofocus: true,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              labelText: 'YouTube URL',
+              hintText: 'https://youtube.com/...',
+              prefixIcon: Icon(Icons.smart_display_outlined),
             ),
-            const SizedBox(height: 10),
-            CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _saveToSong,
-              onChanged: (value) {
-                setState(() {
-                  _saveToSong = value ?? true;
-                });
-              },
-              title: const Text('Save URL to this song'),
-              subtitle: const Text(
-                'Next time, the YouTube button will open directly.',
-              ),
-            ),
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'Search suggestion: $searchText',
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-            ),
-          ],
-        ),
+            onSubmitted: (_) => _submit(),
+          ),
+          const SizedBox(height: 8),
+          CheckboxListTile(
+            value: _saveToSong,
+            contentPadding: EdgeInsets.zero,
+            onChanged: (value) {
+              setState(() {
+                _saveToSong = value ?? true;
+              });
+            },
+            title: const Text('Save this link to the song'),
+            controlAffinity: ListTileControlAffinity.leading,
+          ),
+        ],
       ),
       actions: [
         TextButton(
@@ -1832,9 +1793,9 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
           child: const Text('Cancel'),
         ),
         FilledButton.icon(
-          onPressed: _open,
-          icon: const Icon(Icons.save),
-          label: const Text('Save & Open'),
+          onPressed: _submit,
+          icon: const Icon(Icons.open_in_new),
+          label: const Text('Open'),
         ),
       ],
     );
