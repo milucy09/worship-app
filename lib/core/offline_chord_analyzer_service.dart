@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/services.dart';
 
 import '../models/chord_timeline_marker.dart';
@@ -9,12 +7,38 @@ class OfflineChordAnalysisResult {
   const OfflineChordAnalysisResult({
     required this.durationMs,
     required this.markers,
-    required this.mode,
+    this.mode = 'offline',
+    this.detectedBpm = 0,
+    this.timelineBpm = 0,
+    this.estimatedBars = 0,
+    this.detectedKey = '',
+    this.bpmConfidence = 0,
+    this.keyConfidence = 0,
+    this.blockDensity = '',
+    this.blockMs = 0,
   });
 
   final int durationMs;
   final List<ChordTimelineMarker> markers;
   final String mode;
+
+  final double detectedBpm;
+  final double timelineBpm;
+  final int estimatedBars;
+  final String detectedKey;
+  final double bpmConfidence;
+  final double keyConfidence;
+
+  final String blockDensity;
+  final double blockMs;
+
+  bool get hasDetectedGrid {
+    return timelineBpm > 0 && estimatedBars > 0;
+  }
+
+  bool get hasDetectedKey {
+    return detectedKey.trim().isNotEmpty;
+  }
 }
 
 class OfflineChordAnalyzerService {
@@ -22,66 +46,77 @@ class OfflineChordAnalyzerService {
     'worship_team_chords/offline_chord_analyzer',
   );
 
-  Future<OfflineChordAnalysisResult> analyzeSong(WorshipSong song) async {
-    if (!Platform.isAndroid) {
-      throw UnsupportedError(
-        'Offline analyzer is currently available on Android only.',
+  Future<OfflineChordAnalysisResult> analyzeSong(
+    WorshipSong song, {
+    String blockDensity = 'detailed',
+  }) async {
+    final audioPath = song.audioPath?.trim();
+
+    if (audioPath == null || audioPath.isEmpty) {
+      throw StateError(
+        'This song has no attached MP3/audio. Attach MP3/audio first.',
       );
     }
 
-    final audioPath = song.audioPath;
-
-    if (audioPath == null || audioPath.trim().isEmpty) {
-      throw StateError('This song has no attached MP3/audio file.');
-    }
-
-    final file = File(audioPath);
-
-    if (!await file.exists()) {
-      throw StateError('Attached audio file was not found.');
-    }
-
-    final response = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+    final raw = await _channel.invokeMethod<dynamic>(
       'analyze',
       <String, dynamic>{
         'audioPath': audioPath,
         'songUid': song.uid,
         'key': song.originalKey,
-        'bpm': song.bpm,
+        'bpm': song.bpm <= 0 ? 72 : song.bpm,
         'beatsPerBar': _beatsPerBar(song.timeSignature),
+        'blockDensity': blockDensity,
       },
     );
 
-    if (response == null) {
-      throw StateError('Offline analyzer returned no response.');
+    if (raw is! Map) {
+      throw StateError('Offline analyzer returned an invalid response.');
     }
 
-    final rawMarkers = (response['markers'] as List?) ?? <dynamic>[];
+    final map = Map<dynamic, dynamic>.from(raw);
+    final markerItems = _asList(map['markers']);
+    final markers = <ChordTimelineMarker>[];
 
-    final markers = rawMarkers.map((item) {
-      final map = Map<dynamic, dynamic>.from(item as Map);
+    for (final item in markerItems) {
+      final markerMap = item is Map ? Map<dynamic, dynamic>.from(item) : {};
 
-      final timeMs = _asInt(map['timeMs']);
-      final chord = '${map['chord'] ?? ''}'.trim();
-      final note = '${map['note'] ?? 'Offline Draft'}'.trim();
-
-      return ChordTimelineMarker(
-        id: '${map['id'] ?? 'offline_${song.uid}_$timeMs'}',
-        timeMs: timeMs,
-        chord: chord.isEmpty ? song.originalKey : chord,
-        note: note.isEmpty ? 'Offline Draft' : note,
+      final marker = ChordTimelineMarker(
+        id: _asString(
+          markerMap['id'],
+          fallback:
+              'offline_${song.uid}_${_asInt(markerMap['timeMs'])}_${_asString(markerMap['chord'])}',
+        ),
+        timeMs: _asInt(markerMap['timeMs']),
+        chord: _asString(markerMap['chord']),
+        note: _asString(markerMap['note']),
       );
-    }).toList()
-      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+      if (marker.chord.trim().isNotEmpty) {
+        markers.add(marker);
+      }
+    }
+
+    markers.sort(
+      (left, right) => left.timeMs.compareTo(right.timeMs),
+    );
 
     return OfflineChordAnalysisResult(
-      durationMs: _asInt(response['durationMs']),
+      durationMs: _asInt(map['durationMs']),
       markers: markers,
-      mode: '${response['mode'] ?? 'offline_lite'}',
+      mode: _asString(map['mode'], fallback: 'offline_native'),
+      detectedBpm: _asDouble(map['detectedBpm']),
+      timelineBpm: _asDouble(map['timelineBpm']),
+      estimatedBars: _asInt(map['estimatedBars']),
+      detectedKey: _asString(map['detectedKey']),
+      bpmConfidence: _asDouble(map['bpmConfidence']),
+      keyConfidence: _asDouble(map['keyConfidence']),
+      blockDensity: _asString(map['blockDensity']),
+      blockMs: _asDouble(map['blockMs']),
     );
   }
 
-  static int _beatsPerBar(String timeSignature) {
+  int _beatsPerBar(String timeSignature) {
     final first = timeSignature.split('/').first.trim();
     final parsed = int.tryParse(first);
 
@@ -92,11 +127,34 @@ class OfflineChordAnalyzerService {
     return parsed;
   }
 
-  static int _asInt(dynamic value) {
+  static List<dynamic> _asList(dynamic value) {
+    if (value is List) return value;
+    return <dynamic>[];
+  }
+
+  static int _asInt(dynamic value, {int fallback = 0}) {
     if (value is int) return value;
     if (value is double) return value.round();
     if (value is num) return value.round();
+    if (value is String) return int.tryParse(value.trim()) ?? fallback;
+    return fallback;
+  }
 
-    return int.tryParse('$value') ?? 0;
+  static double _asDouble(dynamic value, {double fallback = 0}) {
+    if (value is double) return value;
+    if (value is int) return value.toDouble();
+    if (value is num) return value.toDouble();
+    if (value is String) return double.tryParse(value.trim()) ?? fallback;
+    return fallback;
+  }
+
+  static String _asString(dynamic value, {String fallback = ''}) {
+    if (value == null) return fallback;
+
+    final text = value.toString().trim();
+
+    if (text.isEmpty) return fallback;
+
+    return text;
   }
 }

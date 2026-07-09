@@ -1,0 +1,7 @@
+# Optional Phase 4A upgrade dependencies.
+# Install only after the core analyzer works.
+# chord-extractor wraps Chordino / NNLS Chroma but also requires a working Vamp plugin setup.
+chord-extractor
+
+# Essentia is useful for BPM / beat / key analysis, but installation support depends on OS and Python version.
+essentia

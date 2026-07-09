@@ -17,6 +17,7 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class OfflineChordAnalyzer(private val context: Context) {
@@ -28,7 +29,8 @@ class OfflineChordAnalyzer(private val context: Context) {
         songUid: String,
         key: String,
         bpm: Int,
-        beatsPerBar: Int
+        beatsPerBar: Int,
+        blockDensity: String = "detailed"
     ): Map<String, Any> {
         val file = File(audioPath)
 
@@ -42,75 +44,146 @@ class OfflineChordAnalyzer(private val context: Context) {
             throw IllegalStateException("Audio is too short or could not be decoded.")
         }
 
-        val safeBpm = if (bpm in 40..220) bpm else 72
         val safeBeatsPerBar = if (beatsPerBar in 2..12) beatsPerBar else 4
+        val guideBpm = if (bpm in 40..220) bpm.toDouble() else 72.0
+        val guideKey = normalizeKeyName(key)
 
-        val barMs = ((60000.0 / safeBpm) * safeBeatsPerBar)
-            .coerceIn(1200.0, 4500.0)
-
-        val windowMs = barMs.coerceIn(1400.0, 3200.0)
-
-        val stepSamples = max(
-            2048,
-            ((barMs / 1000.0) * decoded.sampleRate).toInt()
+        val bpmEstimate = estimateBpm(
+            samples = decoded.samples,
+            sampleRate = decoded.sampleRate,
+            guideBpm = guideBpm
         )
+
+        val detectedBpm = bpmEstimate.bpm.coerceIn(40.0, 220.0)
+        val keyEstimate = estimateKey(
+            samples = decoded.samples,
+            sampleRate = decoded.sampleRate,
+            guideKey = guideKey
+        )
+
+        val detectedKey = keyEstimate.key
+        val barMs = ((60000.0 / detectedBpm) * safeBeatsPerBar)
+            .coerceIn(900.0, 6500.0)
+        val beatMs = (60000.0 / detectedBpm).coerceIn(250.0, 1500.0)
+
+        val estimatedBars = max(
+            1,
+            (decoded.durationMs / barMs).roundToInt()
+        )
+
+        val density = normalizeBlockDensity(blockDensity)
+        val keepRepeatedBlocks = density != "changes"
+        val blockMs = when (density) {
+            "beat" -> beatMs
+            "detailed" -> barMs / 2.0
+            else -> barMs
+        }.coerceIn(250.0, 6500.0)
+
+        val windowMs = when (density) {
+            "beat" -> max(beatMs * 2.2, 900.0)
+            "detailed" -> max(barMs * 0.95, 1100.0)
+            else -> barMs
+        }.coerceIn(900.0, 4200.0)
+        val stepMs = blockMs
 
         val windowSamples = max(
             4096,
-            ((windowMs / 1000.0) * decoded.sampleRate).toInt()
+            ((windowMs / 1000.0) * decoded.sampleRate).roundToInt()
         )
 
-        val candidates = buildDiatonicCandidates(key)
+        val stepSamples = max(
+            2048,
+            ((stepMs / 1000.0) * decoded.sampleRate).roundToInt()
+        )
 
-        val markers = ArrayList<Map<String, Any>>()
+        val candidates = buildChordCandidates(detectedKey)
+        val rawFrames = ArrayList<AnalysisFrame>()
 
         var start = 0
-        var lastChord = ""
-        var index = 0
 
         while (start + 2048 < decoded.samples.size) {
             val length = min(windowSamples, decoded.samples.size - start)
+            val timeMs = ((start.toDouble() / decoded.sampleRate) * 1000.0).roundToInt()
 
             val pick = detectChord(
                 samples = decoded.samples,
                 start = start,
                 length = length,
                 sampleRate = decoded.sampleRate,
-                candidates = candidates
+                candidates = candidates,
+                songKey = detectedKey
             )
 
-            val timeMs = ((start.toDouble() / decoded.sampleRate) * 1000.0).toInt()
-
-            if (pick.chord.isNotBlank() && pick.chord != lastChord) {
-                markers.add(
-                    hashMapOf(
-                        "id" to "offline_${songUid}_${index}_${timeMs}",
-                        "timeMs" to timeMs,
-                        "chord" to pick.chord,
-                        "note" to "Offline Draft • ${pick.confidence.toInt()}%",
-                        "confidence" to pick.confidence,
-                        "source" to "offline_lite"
+            if (pick.chord.isNotBlank()) {
+                rawFrames.add(
+                    AnalysisFrame(
+                        timeMs = quantizeToBeat(timeMs, beatMs),
+                        pick = pick
                     )
                 )
-
-                lastChord = pick.chord
-                index++
             }
 
             start += stepSamples
         }
 
+        val frames = smoothFrames(
+            frames = rawFrames,
+            beatMs = beatMs,
+            barMs = barMs,
+            keepRepeatedBlocks = keepRepeatedBlocks
+        )
+
+        val markers = ArrayList<Map<String, Any>>()
+        var lastChord = ""
+        var index = 0
+
+        for (frame in frames) {
+            val chord = frame.pick.chord.trim()
+
+            if (chord.isBlank()) continue
+            if (!keepRepeatedBlocks && sameChordForDisplay(chord, lastChord)) continue
+
+            val confidence = frame.pick.confidence.coerceIn(35.0, 97.0)
+            val confidenceInt = confidence.roundToInt().coerceIn(1, 99)
+            val status = when {
+                confidenceInt >= 90 -> "High Confidence"
+                confidenceInt >= 78 -> "Good Draft"
+                else -> "Needs Review"
+            }
+
+            val keyWarning = if (frame.pick.keyFit < 45) " • outside key check" else ""
+            val densityNote = when (density) {
+                "beat" -> " • beat blocks"
+                "detailed" -> " • detailed blocks"
+                else -> ""
+            }
+
+            markers.add(
+                hashMapOf(
+                    "id" to "offline_${songUid}_${index}_${frame.timeMs}",
+                    "timeMs" to frame.timeMs,
+                    "chord" to chord,
+                    "note" to "$status • Offline $confidenceInt%$densityNote$keyWarning",
+                    "confidence" to confidence,
+                    "source" to "offline_native_v2"
+                )
+            )
+
+            lastChord = chord
+            index++
+        }
+
         if (markers.isEmpty()) {
-            val fallbackChord = noteName(noteIndex(key))
+            val fallbackChord = noteName(noteIndex(detectedKey))
 
             markers.add(
                 hashMapOf(
                     "id" to "offline_${songUid}_fallback_0",
                     "timeMs" to 0,
                     "chord" to fallbackChord,
-                    "note" to "Offline Draft • needs verification",
+                    "note" to "Needs Review • Offline 35% • fallback chord",
                     "confidence" to 35.0,
-                    "source" to "offline_lite"
+                    "source" to "offline_native_v2"
                 )
             )
         }
@@ -118,17 +191,24 @@ class OfflineChordAnalyzer(private val context: Context) {
         return hashMapOf(
             "durationMs" to decoded.durationMs,
             "sampleRate" to decoded.sampleRate,
-            "mode" to "offline_lite",
-            "keyGuide" to key,
-            "bpmGuide" to safeBpm,
+            "mode" to "offline_native_v2",
+            "keyGuide" to guideKey,
+            "bpmGuide" to guideBpm.roundToInt(),
             "beatsPerBar" to safeBeatsPerBar,
+            "detectedBpm" to detectedBpm,
+            "timelineBpm" to detectedBpm,
+            "estimatedBars" to estimatedBars,
+            "detectedKey" to detectedKey,
+            "bpmConfidence" to bpmEstimate.confidence,
+            "keyConfidence" to keyEstimate.confidence,
+            "blockDensity" to density,
+            "blockMs" to blockMs,
             "markers" to markers
         )
     }
 
     private fun decodeToMonoSamples(audioPath: String): DecodedAudio {
         val metadataDurationMs = readDurationMs(audioPath)
-
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
 
@@ -182,7 +262,6 @@ class OfflineChordAnalyzer(private val context: Context) {
 
             var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
             var sourceFrameIndex = 0L
-
             val maxOutputSamples = targetSampleRate * maxAnalysisSeconds
 
             while (!outputDone && outputSamples.size < maxOutputSamples) {
@@ -195,10 +274,7 @@ class OfflineChordAnalyzer(private val context: Context) {
                         if (inputBuffer != null) {
                             inputBuffer.clear()
 
-                            val sampleSize = extractor.readSampleData(
-                                inputBuffer,
-                                0
-                            )
+                            val sampleSize = extractor.readSampleData(inputBuffer, 0)
 
                             if (sampleSize < 0) {
                                 codec.queueInputBuffer(
@@ -211,13 +287,11 @@ class OfflineChordAnalyzer(private val context: Context) {
 
                                 inputDone = true
                             } else {
-                                val presentationTimeUs = extractor.sampleTime
-
                                 codec.queueInputBuffer(
                                     inputIndex,
                                     0,
                                     sampleSize,
-                                    presentationTimeUs,
+                                    extractor.sampleTime,
                                     0
                                 )
 
@@ -292,15 +366,14 @@ class OfflineChordAnalyzer(private val context: Context) {
             }
 
             val samples = outputSamples.toArray()
-
             val durationMs = if (metadataDurationMs > 0) {
                 metadataDurationMs
             } else {
-                ((samples.size.toDouble() / targetSampleRate) * 1000.0).toInt()
+                ((samples.size.toDouble() / targetSampleRate) * 1000.0).roundToInt()
             }
 
             return DecodedAudio(
-                samples = samples,
+                samples = normalizeSamples(samples),
                 sampleRate = targetSampleRate,
                 durationMs = durationMs
             )
@@ -331,7 +404,6 @@ class OfflineChordAnalyzer(private val context: Context) {
         sourceFrameIndex: Long
     ): Long {
         val safeChannels = max(1, channelCount)
-
         val bytesPerSample = when (pcmEncoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> 4
             AudioFormat.ENCODING_PCM_8BIT -> 1
@@ -339,12 +411,10 @@ class OfflineChordAnalyzer(private val context: Context) {
         }
 
         val frameSize = bytesPerSample * safeChannels
-
         if (frameSize <= 0) return sourceFrameIndex
 
         val frameCount = bytes.size / frameSize
-        val stride = max(1, sourceSampleRate / targetSampleRate)
-
+        val stride = max(1, (sourceSampleRate.toDouble() / targetSampleRate).roundToInt())
         var frameIndex = sourceFrameIndex
 
         for (frame in 0 until frameCount) {
@@ -406,12 +476,195 @@ class OfflineChordAnalyzer(private val context: Context) {
         }
     }
 
+    private fun normalizeSamples(samples: FloatArray): FloatArray {
+        if (samples.isEmpty()) return samples
+
+        var peak = 0.0f
+
+        for (sample in samples) {
+            peak = max(peak, abs(sample))
+        }
+
+        if (peak < 0.0001f || peak <= 0.98f) return samples
+
+        val gain = 0.98f / peak
+        val output = FloatArray(samples.size)
+
+        for (i in samples.indices) {
+            output[i] = (samples[i] * gain).coerceIn(-1.0f, 1.0f)
+        }
+
+        return output
+    }
+
+    private fun estimateBpm(
+        samples: FloatArray,
+        sampleRate: Int,
+        guideBpm: Double
+    ): BpmEstimate {
+        val frameSize = 1024
+        val hop = 512
+        val frameCount = max(0, (samples.size - frameSize) / hop)
+
+        if (frameCount < 12) {
+            return BpmEstimate(guideBpm.coerceIn(40.0, 220.0), 0.35)
+        }
+
+        val envelope = DoubleArray(frameCount)
+        var previousEnergy = 0.0
+
+        for (frame in 0 until frameCount) {
+            val start = frame * hop
+            var energy = 0.0
+
+            for (i in 0 until frameSize) {
+                val sample = samples[start + i].toDouble()
+                energy += sample * sample
+            }
+
+            energy = sqrt(energy / frameSize)
+            envelope[frame] = max(0.0, energy - previousEnergy)
+            previousEnergy = energy * 0.92 + previousEnergy * 0.08
+        }
+
+        val mean = envelope.average().coerceAtLeast(0.0000001)
+        for (i in envelope.indices) {
+            envelope[i] = max(0.0, envelope[i] - mean * 0.55)
+        }
+
+        var bestBpm = guideBpm.coerceIn(55.0, 180.0)
+        var bestScore = -1.0
+        var secondScore = -1.0
+
+        for (bpm in 55..180) {
+            val lag = ((60.0 / bpm) * sampleRate / hop).roundToInt()
+            if (lag < 2 || lag >= envelope.size / 2) continue
+
+            var score = 0.0
+            var count = 0
+
+            for (i in lag until envelope.size) {
+                score += envelope[i] * envelope[i - lag]
+                count++
+            }
+
+            if (count <= 0) continue
+
+            score /= count
+
+            val guideFamily = listOf(guideBpm, guideBpm * 2.0, guideBpm / 2.0)
+            if (guideFamily.any { abs(it - bpm) <= 4.5 }) {
+                score *= 1.05
+            }
+
+            if (bpm in 68..156) {
+                score *= 1.02
+            }
+
+            if (score > bestScore) {
+                secondScore = bestScore
+                bestScore = score
+                bestBpm = bpm.toDouble()
+            } else if (score > secondScore) {
+                secondScore = score
+            }
+        }
+
+        if (bestScore <= 0.0) {
+            return BpmEstimate(guideBpm.coerceIn(40.0, 220.0), 0.40)
+        }
+
+        val separation = if (secondScore > 0.0) {
+            (bestScore - secondScore) / bestScore
+        } else {
+            0.40
+        }
+
+        val confidence = (0.55 + separation * 1.35).coerceIn(0.50, 0.96)
+
+        return BpmEstimate(bestBpm, confidence)
+    }
+
+    private fun estimateKey(
+        samples: FloatArray,
+        sampleRate: Int,
+        guideKey: String
+    ): KeyEstimate {
+        val maxSamples = min(samples.size, sampleRate * 90)
+        val chunkSamples = max(sampleRate * 4, 32768)
+        val stepSamples = max(sampleRate * 8, chunkSamples)
+        val chroma = DoubleArray(12)
+
+        var start = 0
+        var chunkCount = 0
+
+        while (start + 4096 < maxSamples) {
+            val length = min(chunkSamples, maxSamples - start)
+            val frame = buildChroma(
+                samples = samples,
+                start = start,
+                length = length,
+                sampleRate = sampleRate
+            )
+
+            for (i in 0 until 12) {
+                chroma[i] += frame.total[i]
+            }
+
+            chunkCount++
+            start += stepSamples
+        }
+
+        if (chunkCount <= 0 || chroma.sum() <= 0.000001) {
+            return KeyEstimate(guideKey, 0.45)
+        }
+
+        val majorProfile = doubleArrayOf(
+            6.35, 2.23, 3.48, 2.33, 4.38, 4.09,
+            2.52, 5.19, 2.39, 3.66, 2.29, 2.88
+        )
+
+        var bestRoot = noteIndex(guideKey)
+        var bestScore = -999999.0
+        var secondScore = -999999.0
+
+        for (root in 0 until 12) {
+            var score = 0.0
+
+            for (i in 0 until 12) {
+                score += chroma[floorMod(root + i, 12)] * majorProfile[i]
+            }
+
+            if (root == noteIndex(guideKey)) {
+                score *= 1.03
+            }
+
+            if (score > bestScore) {
+                secondScore = bestScore
+                bestScore = score
+                bestRoot = root
+            } else if (score > secondScore) {
+                secondScore = score
+            }
+        }
+
+        val confidence = if (bestScore <= 0.0) {
+            0.45
+        } else {
+            (0.50 + ((bestScore - secondScore) / bestScore) * 1.80)
+                .coerceIn(0.50, 0.95)
+        }
+
+        return KeyEstimate(noteName(bestRoot), confidence)
+    }
+
     private fun detectChord(
         samples: FloatArray,
         start: Int,
         length: Int,
         sampleRate: Int,
-        candidates: List<ChordCandidate>
+        candidates: List<ChordCandidate>,
+        songKey: String
     ): ChordPick {
         val chroma = buildChroma(
             samples = samples,
@@ -420,18 +673,19 @@ class OfflineChordAnalyzer(private val context: Context) {
             sampleRate = sampleRate
         )
 
-        val totalEnergy = chroma.sum()
+        val totalEnergy = chroma.total.sum()
 
         if (totalEnergy <= 0.000001) {
             return ChordPick(
-                chord = candidates.firstOrNull()?.name ?: "D",
-                confidence = 35.0
+                chord = noteName(noteIndex(songKey)),
+                confidence = 35.0,
+                score = 0.0,
+                keyFit = 50
             )
         }
 
         var bestCandidate = candidates.first()
         var bestScore = -999.0
-
         var secondScore = -999.0
 
         for (candidate in candidates) {
@@ -450,14 +704,17 @@ class OfflineChordAnalyzer(private val context: Context) {
             }
         }
 
-        val separation = bestScore - secondScore
+        val separation = (bestScore - secondScore).coerceAtLeast(0.0)
+        val energyQuality = (totalEnergy / (totalEnergy + 2.0)).coerceIn(0.0, 1.0)
 
-        val confidence = ((separation * 220.0) + 45.0)
-            .coerceIn(35.0, 92.0)
+        val confidence = ((separation * 185.0) + 48.0 + energyQuality * 10.0 + bestCandidate.keyFit * 0.055)
+            .coerceIn(35.0, 97.0)
 
         return ChordPick(
             chord = bestCandidate.name,
-            confidence = confidence
+            confidence = confidence,
+            score = bestScore,
+            keyFit = bestCandidate.keyFit
         )
     }
 
@@ -466,14 +723,14 @@ class OfflineChordAnalyzer(private val context: Context) {
         start: Int,
         length: Int,
         sampleRate: Int
-    ): DoubleArray {
-        val chroma = DoubleArray(12)
-
+    ): ChromaFrame {
+        val total = DoubleArray(12)
+        val bass = DoubleArray(12)
         val safeLength = min(length, samples.size - start)
 
-        if (safeLength <= 0) return chroma
+        if (safeLength <= 0) return ChromaFrame(total = total, bass = bass)
 
-        for (midi in 40..84) {
+        for (midi in 36..84) {
             val frequency = 440.0 * 2.0.pow((midi - 69) / 12.0)
 
             if (frequency >= sampleRate / 2.0) continue
@@ -487,15 +744,25 @@ class OfflineChordAnalyzer(private val context: Context) {
             )
 
             val pitchClass = floorMod(midi, 12)
+            val weighted = amplitude * when {
+                midi < 48 -> 0.85
+                midi < 60 -> 1.15
+                else -> 1.0
+            }
 
-            chroma[pitchClass] += amplitude
+            total[pitchClass] += weighted
+
+            if (midi in 36..55) {
+                bass[pitchClass] += amplitude
+            }
         }
 
-        for (i in chroma.indices) {
-            chroma[i] = ln(1.0 + chroma[i])
+        for (i in 0 until 12) {
+            total[i] = ln(1.0 + total[i])
+            bass[i] = ln(1.0 + bass[i])
         }
 
-        return chroma
+        return ChromaFrame(total = total, bass = bass)
     }
 
     private fun goertzel(
@@ -517,7 +784,6 @@ class OfflineChordAnalyzer(private val context: Context) {
 
         for (i in 0 until actualLength) {
             val sampleIndex = start + i
-
             val window = if (actualLength > 1) {
                 0.5 - 0.5 * cos((2.0 * PI * i) / (actualLength - 1))
             } else {
@@ -536,53 +802,241 @@ class OfflineChordAnalyzer(private val context: Context) {
 
     private fun scoreCandidate(
         candidate: ChordCandidate,
-        chroma: DoubleArray,
+        chroma: ChromaFrame,
         totalEnergy: Double
     ): Double {
-        val root = chroma[candidate.root]
-        val third = chroma[candidate.third]
-        val fifth = chroma[candidate.fifth]
+        var toneEnergy = 0.0
+        var nonToneEnergy = 0.0
 
-        val toneEnergy = root * 1.35 + third * 0.95 + fifth * 1.10
+        val toneSet = candidate.tones.toSet()
+
+        for (i in 0 until 12) {
+            if (toneSet.contains(i)) {
+                toneEnergy += chroma.total[i] * if (i == candidate.root) 1.30 else 1.0
+            } else {
+                nonToneEnergy += chroma.total[i]
+            }
+        }
+
         val normalizedToneEnergy = toneEnergy / (totalEnergy + 0.0000001)
-        val rootBoost = root / (totalEnergy + 0.0000001)
+        val nonTonePenalty = nonToneEnergy / (totalEnergy + 0.0000001)
+        val rootBoost = chroma.total[candidate.root] / (totalEnergy + 0.0000001)
+        val bassTotal = chroma.bass.sum() + 0.0000001
+        val bassRootBoost = chroma.bass[candidate.root] / bassTotal
+        val keyBias = candidate.keyFit / 100.0
 
-        return normalizedToneEnergy + rootBoost * 0.25
+        return normalizedToneEnergy * 1.35 -
+            nonTonePenalty * 0.22 +
+            rootBoost * 0.22 +
+            bassRootBoost * 0.16 +
+            keyBias * 0.10
     }
 
-    private fun buildDiatonicCandidates(key: String): List<ChordCandidate> {
-        val root = noteIndex(key)
-
-        val degreeIntervals = intArrayOf(0, 2, 4, 5, 7, 9)
-        val isMinorDegree = booleanArrayOf(false, true, true, false, false, true)
-
+    private fun buildChordCandidates(key: String): List<ChordCandidate> {
+        val keyRoot = noteIndex(key)
         val candidates = ArrayList<ChordCandidate>()
+        val seen = HashSet<String>()
 
-        for (i in degreeIntervals.indices) {
-            val chordRoot = floorMod(root + degreeIntervals[i], 12)
-            val minor = isMinorDegree[i]
+        fun addCandidate(root: Int, minor: Boolean, keyFit: Int) {
+            val fixedRoot = floorMod(root, 12)
+            val name = noteName(fixedRoot) + if (minor) "m" else ""
 
-            val name = noteName(chordRoot) + if (minor) "m" else ""
+            if (seen.contains(name)) return
+
+            seen.add(name)
 
             val third = if (minor) {
-                floorMod(chordRoot + 3, 12)
+                floorMod(fixedRoot + 3, 12)
             } else {
-                floorMod(chordRoot + 4, 12)
+                floorMod(fixedRoot + 4, 12)
             }
 
-            val fifth = floorMod(chordRoot + 7, 12)
+            val fifth = floorMod(fixedRoot + 7, 12)
 
             candidates.add(
                 ChordCandidate(
                     name = name,
-                    root = chordRoot,
-                    third = third,
-                    fifth = fifth
+                    root = fixedRoot,
+                    tones = intArrayOf(fixedRoot, third, fifth),
+                    keyFit = keyFit.coerceIn(1, 100)
                 )
             )
         }
 
+        val degreeIntervals = intArrayOf(0, 2, 4, 5, 7, 9)
+        val isMinorDegree = booleanArrayOf(false, true, true, false, false, true)
+        val keyFits = intArrayOf(99, 91, 86, 97, 98, 96)
+
+        for (i in degreeIntervals.indices) {
+            addCandidate(
+                root = keyRoot + degreeIntervals[i],
+                minor = isMinorDegree[i],
+                keyFit = keyFits[i]
+            )
+        }
+
+        // Common worship colors: V/V, bVII, VI major, iv minor.
+        addCandidate(keyRoot + 2, minor = false, keyFit = 82)
+        addCandidate(keyRoot + 10, minor = false, keyFit = 72)
+        addCandidate(keyRoot + 9, minor = false, keyFit = 60)
+        addCandidate(keyRoot + 5, minor = true, keyFit = 62)
+
+        // Keep a full fallback vocabulary so the analyzer can still find songs
+        // that are not perfectly diatonic.
+        for (root in 0 until 12) {
+            addCandidate(root, minor = false, keyFit = keyFitScore(root, false, keyRoot))
+            addCandidate(root, minor = true, keyFit = keyFitScore(root, true, keyRoot))
+        }
+
         return candidates
+    }
+
+    private fun keyFitScore(
+        root: Int,
+        minor: Boolean,
+        keyRoot: Int
+    ): Int {
+        val interval = floorMod(root - keyRoot, 12)
+
+        if (!minor && interval == 0) return 98
+        if (!minor && interval == 5) return 96
+        if (!minor && interval == 7) return 96
+        if (minor && interval == 9) return 95
+        if (minor && interval == 2) return 90
+        if (minor && interval == 4) return 86
+        if (!minor && interval == 2) return 82
+        if (!minor && interval == 10) return 72
+        if (!minor && interval == 9) return 58
+        if (minor && interval == 5) return 60
+
+        return 38
+    }
+
+    private fun smoothFrames(
+        frames: List<AnalysisFrame>,
+        beatMs: Double,
+        barMs: Double,
+        keepRepeatedBlocks: Boolean
+    ): List<AnalysisFrame> {
+        if (frames.size <= 2) return frames
+
+        val cleaned = frames.toMutableList()
+
+        for (i in 1 until cleaned.size - 1) {
+            val previous = cleaned[i - 1]
+            val current = cleaned[i]
+            val next = cleaned[i + 1]
+
+            if (
+                sameChordForDisplay(previous.pick.chord, next.pick.chord) &&
+                !sameChordForDisplay(previous.pick.chord, current.pick.chord) &&
+                current.pick.confidence < 88.0
+            ) {
+                cleaned[i] = current.copy(
+                    pick = current.pick.copy(
+                        chord = previous.pick.chord,
+                        confidence = max(current.pick.confidence, previous.pick.confidence - 3.0),
+                        keyFit = previous.pick.keyFit
+                    )
+                )
+            }
+        }
+
+        val output = ArrayList<AnalysisFrame>()
+
+        for (frame in cleaned) {
+            if (output.isEmpty()) {
+                output.add(frame)
+                continue
+            }
+
+            val previous = output.last()
+            val close = abs(frame.timeMs - previous.timeMs) <= max(beatMs * 0.55, 450.0)
+
+            if (!keepRepeatedBlocks && close && sameChordForDisplay(frame.pick.chord, previous.pick.chord)) {
+                if (frame.pick.confidence > previous.pick.confidence) {
+                    output[output.size - 1] = frame
+                }
+                continue
+            }
+
+            output.add(frame)
+        }
+
+        if (output.size <= 2) return output
+
+        val finalOutput = ArrayList<AnalysisFrame>()
+        var index = 0
+
+        while (index < output.size) {
+            val current = output[index]
+            val nextIndex = index + 1
+
+            if (
+                nextIndex < output.size - 1 &&
+                current.pick.confidence < 72.0 &&
+                abs(output[nextIndex].timeMs - current.timeMs) < barMs * 0.65
+            ) {
+                index++
+                continue
+            }
+
+            finalOutput.add(current)
+            index++
+        }
+
+        return finalOutput
+    }
+
+    private fun normalizeBlockDensity(value: String): String {
+        val clean = value.trim().lowercase()
+
+        return when (clean) {
+            "beat", "beats", "beat_blocks" -> "beat"
+            "detailed", "detail", "half", "half_bar", "halfbar", "dense" -> "detailed"
+            else -> "changes"
+        }
+    }
+
+    private fun sameChordForDisplay(first: String, second: String): Boolean {
+        if (first.isBlank() || second.isBlank()) return false
+        return normalizeChordForCompare(first) == normalizeChordForCompare(second)
+    }
+
+    private fun normalizeChordForCompare(chord: String): String {
+        val clean = chord
+            .trim()
+            .replace("♯", "#")
+            .replace("♭", "b")
+            .split("/")
+            .first()
+
+        val match = Regex("^([A-Ga-g](?:#|b)?)(.*)$").find(clean) ?: return clean.uppercase()
+        val root = noteName(noteIndex(match.groupValues[1]))
+        val suffix = match.groupValues[2].lowercase()
+        val minor = suffix.startsWith("m") && !suffix.startsWith("maj")
+
+        return root + if (minor) "m" else ""
+    }
+
+    private fun quantizeToBeat(timeMs: Int, beatMs: Double): Int {
+        if (beatMs <= 0.0) return timeMs
+        return (timeMs / beatMs).roundToInt() * beatMs.roundToInt()
+    }
+
+    private fun normalizeKeyName(value: String): String {
+        val clean = value
+            .trim()
+            .replace("♯", "#")
+            .replace("♭", "b")
+
+        val match = Regex("^([A-Ga-g](?:#|b)?)").find(clean)
+
+        return if (match == null) {
+            "D"
+        } else {
+            noteName(noteIndex(match.groupValues[1]))
+        }
     }
 
     private fun noteIndex(note: String): Int {
@@ -649,7 +1103,6 @@ class OfflineChordAnalyzer(private val context: Context) {
 
         return try {
             retriever.setDataSource(audioPath)
-
             retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_DURATION
             )?.toIntOrNull() ?: 0
@@ -670,16 +1123,38 @@ private data class DecodedAudio(
     val durationMs: Int
 )
 
+private data class ChromaFrame(
+    val total: DoubleArray,
+    val bass: DoubleArray
+)
+
+private data class BpmEstimate(
+    val bpm: Double,
+    val confidence: Double
+)
+
+private data class KeyEstimate(
+    val key: String,
+    val confidence: Double
+)
+
 private data class ChordCandidate(
     val name: String,
     val root: Int,
-    val third: Int,
-    val fifth: Int
+    val tones: IntArray,
+    val keyFit: Int
 )
 
 private data class ChordPick(
     val chord: String,
-    val confidence: Double
+    val confidence: Double,
+    val score: Double,
+    val keyFit: Int
+)
+
+private data class AnalysisFrame(
+    val timeMs: Int,
+    val pick: ChordPick
 )
 
 private class FloatList {

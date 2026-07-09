@@ -419,9 +419,8 @@ class ChordAnalysisAlignmentService {
       suffix = _cleanWorshipSuffix(suffix);
     }
 
-    final normalizedBass = bass.isEmpty
-        ? ''
-        : '/${_normalizePitch(_formatRoot(bass))}';
+    final normalizedBass =
+        bass.isEmpty ? '' : '/${_normalizePitch(_formatRoot(bass))}';
 
     return '$root$suffix$normalizedBass';
   }
@@ -521,11 +520,8 @@ class ChordAnalysisAlignmentService {
   }
 
   static String _normalizeSuffix(String suffix) {
-    final clean = suffix
-        .trim()
-        .replaceAll(' ', '')
-        .replaceAll('Δ', 'maj')
-        .toLowerCase();
+    final clean =
+        suffix.trim().replaceAll(' ', '').replaceAll('Δ', 'maj').toLowerCase();
 
     if (clean.isEmpty) return '';
     if (clean == 'm' || clean == 'min' || clean == 'minor') return 'm';

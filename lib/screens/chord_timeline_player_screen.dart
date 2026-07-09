@@ -7,7 +7,9 @@ import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../core/audio_chord_analysis_service.dart';
+import '../core/analyzer_auto_mode_service.dart';
 import '../core/chord_analysis_alignment_service.dart';
+import '../core/chord_learning_memory_service.dart';
 import '../core/chord_timeline_store.dart';
 import '../core/offline_chord_analyzer_service.dart';
 import '../core/song_content_normalizer.dart';
@@ -25,6 +27,7 @@ enum _TimelineBottomMode {
 }
 
 enum _AnalyzerRunMode {
+  auto,
   best,
   server,
   offline,
@@ -57,6 +60,9 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
   final AudioPlayer _player = AudioPlayer();
   final ChordTimelineStore _store = ChordTimelineStore();
+  final ChordLearningMemoryService _learningMemory =
+      const ChordLearningMemoryService();
+  final AnalyzerAutoModeService _autoAnalyzer = const AnalyzerAutoModeService();
   final ScrollController _timelineScrollController = ScrollController();
 
   StreamSubscription<Duration>? _positionSub;
@@ -86,10 +92,21 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   bool _autoDetectBpmBeforeAnalyze = true;
   double? _detectedBpm;
   int? _detectedBarCount;
+  String? _detectedKey;
+  double? _detectedKeyConfidence;
+  String? _detectedAnalyzerEngine;
   String? _bpmAnalysisNote;
 
+  int _learningSampleCount = 0;
+  int _learningSuggestionCount = 0;
+
+  bool _lastServerAvailable = false;
+  bool _lastOfflineAvailable = false;
+  String _autoAnalyzerStatus = 'Auto analyzer not checked yet.';
+  String _verificationStatus = 'Draft timeline';
+
   _TempoAnalysisMode _tempoAnalysisMode = _TempoAnalysisMode.original;
-  _AnalyzerRunMode _lastAnalyzerMode = _AnalyzerRunMode.server;
+  _AnalyzerRunMode _lastAnalyzerMode = _AnalyzerRunMode.auto;
 
   String _loadingText = 'Loading audio...';
   String? _error;
@@ -143,6 +160,17 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
   double get _barMs => _beatMs * _beatsPerBar;
 
+  String get _analysisKeyGuide {
+    final detected = _detectedKey?.trim();
+    final confidence = _detectedKeyConfidence ?? 0.0;
+
+    if (detected != null && detected.isNotEmpty && confidence >= 0.55) {
+      return detected;
+    }
+
+    return widget.song.originalKey;
+  }
+
   int get _currentBar {
     if (_barMs <= 0) return 0;
     return (_position.inMilliseconds / _barMs).floor();
@@ -166,6 +194,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       16,
       math.max(durationBars, markerBars),
     );
+  }
+
+  int get _verifiedBlockCount {
+    return _markers.where((marker) => _noteHasVerified(marker.note)).length;
   }
 
   @override
@@ -257,8 +289,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         _markers = savedMarkers;
       });
 
+      await _refreshLearningStats();
+
       if (savedMarkers.isEmpty) {
-        await _analyzeBestAccuracyAndSave(showSnackbar: false);
+        await _runSmartAutoAnalyzerAndSave(showSnackbar: false);
         return;
       }
 
@@ -285,6 +319,383 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       key: widget.song.originalKey,
       enabled: _worshipCleanMode,
     );
+  }
+
+  Future<void> _refreshLearningStats() async {
+    final count = await _learningMemory.sampleCount(
+      audioPath: widget.song.audioPath,
+    );
+
+    if (!mounted) return;
+
+    setState(() {
+      _learningSampleCount = count;
+    });
+  }
+
+  Future<AnalyzerAutoModeReport> _inspectAutoAnalyzer() async {
+    final report = await _autoAnalyzer.inspect(
+      baseUrl: _audioAnalyzerBaseUrl,
+      isAndroid: Platform.isAndroid,
+      learningSampleCount: _learningSampleCount,
+    );
+
+    if (!mounted) return report;
+
+    setState(() {
+      _lastServerAvailable = report.serverAvailable;
+      _lastOfflineAvailable = report.offlineAvailable;
+      _autoAnalyzerStatus = report.message;
+    });
+
+    return report;
+  }
+
+  Future<void> _runSmartAutoAnalyzerAndSave({
+    bool showSnackbar = true,
+  }) async {
+    setState(() {
+      _loading = true;
+      _loadingText = 'Checking best available analyzer...';
+      _analysisError = null;
+      _lastAnalyzerMode = _AnalyzerRunMode.auto;
+    });
+
+    await _refreshLearningStats();
+    final report = await _inspectAutoAnalyzer();
+
+    if (!mounted) return;
+
+    setState(() {
+      _loadingText = report.loadingText;
+    });
+
+    if (report.choice == AnalyzerAutoModeChoice.best) {
+      await _analyzeBestAccuracyAndSave(showSnackbar: showSnackbar);
+      return;
+    }
+
+    if (report.choice == AnalyzerAutoModeChoice.server) {
+      await _analyzeMp3AndSave(showSnackbar: showSnackbar);
+      return;
+    }
+
+    if (report.choice == AnalyzerAutoModeChoice.offline) {
+      await _analyzeOfflineAndSave(showSnackbar: showSnackbar);
+      return;
+    }
+
+    setState(() {
+      _analysisError = report.message;
+      _loading = false;
+    });
+
+    if (showSnackbar && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(report.message)),
+      );
+    }
+  }
+
+  Future<void> _verifyCurrentTimeline() async {
+    if (_markers.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No chord blocks to verify yet.')),
+      );
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Mark timeline as verified?'),
+          content: Text(
+            'This will mark all ${_markers.length} chord block(s) as Verified 99% and save them into local learning memory. Use this only after reviewing the timeline.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(context, true),
+              icon: const Icon(Icons.verified_outlined),
+              label: const Text('Verify timeline'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmed != true) return;
+
+    setState(() {
+      _loading = true;
+      _loadingText = 'Saving verified timeline...';
+      _analysisError = null;
+    });
+
+    final verifiedMarkers = <ChordTimelineMarker>[];
+
+    for (final marker in _markers) {
+      final confidence = ChordAnalysisAlignmentService.confidenceFromNote(
+        marker.note,
+      );
+      final note = _appendLearningVerifiedNote(marker.note, 'Verified 99%');
+      final verifiedMarker = _copyMarkerWith(marker, note: note);
+
+      verifiedMarkers.add(verifiedMarker);
+
+      await _learningMemory.learnVerified(
+        songUid: widget.song.uid,
+        songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+        songKey: _analysisKeyGuide,
+        chord: verifiedMarker.chord,
+        source: _sourceFromAnalyzerNote(marker.note),
+        timeMs: verifiedMarker.timeMs,
+        bpm: _effectiveBpm.round(),
+        beatsPerBar: _beatsPerBar,
+        originalConfidence: math.max(confidence, 90),
+        analyzerNote: marker.note,
+        audioPath: widget.song.audioPath,
+      );
+    }
+
+    await _store.saveMarkers(
+      songUid: widget.song.uid,
+      markers: verifiedMarkers,
+    );
+    await _refreshLearningStats();
+
+    if (!mounted) return;
+
+    setState(() {
+      _markers = verifiedMarkers;
+      _verificationStatus =
+          'Verified 99% • ${verifiedMarkers.length} chord blocks saved';
+      _loading = false;
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Verified ${verifiedMarkers.length} chord block(s) and saved learning memory.',
+        ),
+      ),
+    );
+  }
+
+  Future<List<ChordTimelineMarker>> _applyLearningToAnalyzerMarkers({
+    required List<ChordTimelineMarker> markers,
+    required String sourceName,
+  }) async {
+    final learned = await _learningMemory.applyToMarkers(
+      markers: markers,
+      songUid: widget.song.uid,
+      songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+      songKey: _analysisKeyGuide,
+      bpm: _effectiveBpm.round(),
+      beatsPerBar: _beatsPerBar,
+      sourceName: sourceName,
+      worshipCleanMode: _worshipCleanMode,
+      audioPath: widget.song.audioPath,
+    );
+
+    final learnedCount = learned.where((marker) {
+      return marker.note.toLowerCase().contains('learned');
+    }).length;
+
+    if (mounted) {
+      setState(() {
+        _learningSuggestionCount = learnedCount;
+      });
+    }
+
+    return learned;
+  }
+
+  Future<ChordTimelineMarker> _learnFromMarkerEdit({
+    required ChordTimelineMarker before,
+    required ChordTimelineMarker after,
+  }) async {
+    final beforeChord = ChordLearningMemoryService.normalizeChord(
+      before.chord,
+      worshipCleanMode: false,
+    );
+    final afterChord = ChordLearningMemoryService.normalizeChord(
+      after.chord,
+      worshipCleanMode: false,
+    );
+
+    final chordChanged = beforeChord != afterChord;
+    final markedVerified = _noteHasVerified(after.note);
+
+    if (!chordChanged && !markedVerified) {
+      return after;
+    }
+
+    final source = _sourceFromAnalyzerNote(before.note);
+    final confidence = ChordAnalysisAlignmentService.confidenceFromNote(
+      before.note,
+    );
+
+    if (chordChanged) {
+      await _learningMemory.learnCorrection(
+        songUid: widget.song.uid,
+        songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+        songKey: _analysisKeyGuide,
+        detectedChord: before.chord,
+        correctedChord: after.chord,
+        source: source,
+        timeMs: after.timeMs,
+        bpm: _effectiveBpm.round(),
+        beatsPerBar: _beatsPerBar,
+        originalConfidence: confidence,
+        verified: true,
+        analyzerNote: before.note,
+        audioPath: widget.song.audioPath,
+      );
+    } else {
+      await _learningMemory.learnVerified(
+        songUid: widget.song.uid,
+        songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+        songKey: _analysisKeyGuide,
+        chord: after.chord,
+        source: source,
+        timeMs: after.timeMs,
+        bpm: _effectiveBpm.round(),
+        beatsPerBar: _beatsPerBar,
+        originalConfidence: confidence,
+        analyzerNote: before.note,
+        audioPath: widget.song.audioPath,
+      );
+    }
+
+    await _refreshLearningStats();
+
+    final note = _appendLearningVerifiedNote(
+      after.note,
+      chordChanged ? 'Verified 99% • Learned correction' : 'Verified 99%',
+    );
+
+    return _copyMarkerWith(after, note: note);
+  }
+
+  Future<ChordTimelineMarker> _learnFromNewVerifiedMarker(
+    ChordTimelineMarker marker,
+  ) async {
+    if (!_noteHasVerified(marker.note)) return marker;
+
+    await _learningMemory.learnVerified(
+      songUid: widget.song.uid,
+      songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+      songKey: _analysisKeyGuide,
+      chord: marker.chord,
+      source: 'Manual',
+      timeMs: marker.timeMs,
+      bpm: _effectiveBpm.round(),
+      beatsPerBar: _beatsPerBar,
+      originalConfidence: 99,
+      analyzerNote: marker.note,
+      audioPath: widget.song.audioPath,
+    );
+
+    await _refreshLearningStats();
+    return marker;
+  }
+
+  Future<void> _applyLearningToCurrentTimeline() async {
+    if (_markers.isEmpty) return;
+
+    final learned = await _applyLearningToAnalyzerMarkers(
+      markers: _markers,
+      sourceName: 'Timeline',
+    );
+
+    setState(() {
+      _markers = learned;
+    });
+
+    await _saveMarkers();
+
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          _learningSuggestionCount <= 0
+              ? 'Learning memory checked. No matching corrections yet.'
+              : 'Applied $_learningSuggestionCount learned suggestion(s).',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _clearLearningMemory() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Clear learning memory?'),
+          content: const Text(
+            'This removes locally saved chord corrections and verified samples. Your saved song timeline markers will not be deleted.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(context, true),
+              icon: const Icon(Icons.delete_outline),
+              label: const Text('Clear'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmed != true) return;
+
+    await _learningMemory.clear(audioPath: widget.song.audioPath);
+    await _refreshLearningStats();
+
+    if (!mounted) return;
+
+    setState(() {
+      _learningSuggestionCount = 0;
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Learning memory cleared.')),
+    );
+  }
+
+  bool _noteHasVerified(String note) {
+    return note.toLowerCase().contains('verified');
+  }
+
+  String _sourceFromAnalyzerNote(String note) {
+    final lower = note.toLowerCase();
+    if (lower.contains('server + offline') || lower.contains('consensus')) {
+      return 'Consensus';
+    }
+    if (lower.contains('server')) return 'Server';
+    if (lower.contains('offline')) return 'Offline';
+    if (lower.contains('manual')) return 'Manual';
+    return 'Timeline';
+  }
+
+  String _appendLearningVerifiedNote(String current, String addition) {
+    final clean = current.trim();
+    final lower = clean.toLowerCase();
+
+    if (lower.contains(addition.toLowerCase())) return clean;
+    if (clean.isEmpty) return addition;
+    if (lower.contains('verified 99%')) return clean;
+
+    return '$clean • $addition';
   }
 
   Future<void> _setWorshipCleanMode(bool value) async {
@@ -365,7 +776,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Yamaha shows more bars because it detected a faster timeline tempo. Your app used the saved song BPM, so 72 BPM gives about 86 bars for this audio.',
+                'Some analyzers show more bars when they detect a faster timeline tempo. If the saved song BPM is too slow, the timeline will show fewer bars.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
@@ -419,7 +830,6 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     });
   }
 
-
   Future<void> _analyzeBpmGridFromAudio({
     bool showSnackbar = true,
   }) async {
@@ -462,23 +872,12 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     if (!mounted) return;
 
-    final allMarkers = <ChordTimelineMarker>[
-      ...?serverResult?.markers,
-      ...?offlineResult?.markers,
-    ]..sort((a, b) => a.timeMs.compareTo(b.timeMs));
-
-    final durationMs = math.max(
-      math.max(serverResult?.durationMs ?? 0, offlineResult?.durationMs ?? 0),
-      _duration.inMilliseconds,
+    final applied = _autoApplyBpmGridFromDrafts(
+      serverResult: serverResult,
+      offlineResult: offlineResult,
     );
 
-    final estimate = _estimateBpmGrid(
-      markers: allMarkers,
-      durationMs: durationMs,
-      beatsPerBar: _beatsPerBar,
-    );
-
-    if (estimate == null) {
+    if (!applied) {
       setState(() {
         _analysisError = [
           'BPM/Grid analysis failed.',
@@ -500,15 +899,6 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       return;
     }
 
-    _applyBpmGridEstimate(
-      estimate: estimate,
-      sourceName: serverResult != null && offlineResult != null
-          ? 'Server + Offline'
-          : serverResult != null
-              ? 'Server'
-              : 'Offline',
-    );
-
     if (!mounted) return;
 
     setState(() {
@@ -519,24 +909,51 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Detected ${estimate.bpm.round()} BPM grid • ${estimate.barCount} bars.',
+            _bpmAnalysisNote ?? 'Detected BPM/grid successfully.',
           ),
         ),
       );
     }
   }
 
-  void _autoApplyBpmGridFromAnalyzerResult({
+  bool _autoApplyBpmGridFromAnalyzerResult({
     required List<ChordTimelineMarker> markers,
     required int durationMs,
     required String sourceName,
+    double? detectedBpm,
+    double? timelineBpm,
+    int? estimatedBars,
+    String? detectedKey,
+    double? gridConfidence,
+    double? keyConfidence,
+    String? engine,
   }) {
-    if (!_autoDetectBpmBeforeAnalyze) return;
+    if (!_autoDetectBpmBeforeAnalyze) return false;
 
     final effectiveDurationMs = math.max(
       durationMs,
       _duration.inMilliseconds,
     );
+
+    final metadataEstimate = _estimateFromAnalyzerMetadata(
+      detectedBpm: detectedBpm,
+      timelineBpm: timelineBpm,
+      estimatedBars: estimatedBars,
+      durationMs: effectiveDurationMs,
+      beatsPerBar: _beatsPerBar,
+      confidence: gridConfidence,
+    );
+
+    if (metadataEstimate != null) {
+      _applyBpmGridEstimate(
+        estimate: metadataEstimate,
+        sourceName: sourceName,
+        detectedKey: detectedKey,
+        keyConfidence: keyConfidence,
+        engine: engine,
+      );
+      return true;
+    }
 
     final estimate = _estimateBpmGrid(
       markers: markers,
@@ -544,19 +961,39 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       beatsPerBar: _beatsPerBar,
     );
 
-    if (estimate == null) return;
+    if (estimate == null) return false;
 
     _applyBpmGridEstimate(
       estimate: estimate,
       sourceName: sourceName,
+      detectedKey: detectedKey,
+      keyConfidence: keyConfidence,
+      engine: engine,
     );
+    return true;
   }
 
-  void _autoApplyBpmGridFromDrafts({
+  bool _autoApplyBpmGridFromDrafts({
     required _AnalyzerDraftResult? serverResult,
     required _AnalyzerDraftResult? offlineResult,
   }) {
-    if (!_autoDetectBpmBeforeAnalyze) return;
+    if (!_autoDetectBpmBeforeAnalyze) return false;
+
+    final metadataCandidate = _bestMetadataCandidateFromDrafts(
+      serverResult: serverResult,
+      offlineResult: offlineResult,
+    );
+
+    if (metadataCandidate != null) {
+      _applyBpmGridEstimate(
+        estimate: metadataCandidate.estimate,
+        sourceName: metadataCandidate.sourceName,
+        detectedKey: metadataCandidate.detectedKey,
+        keyConfidence: metadataCandidate.keyConfidence,
+        engine: metadataCandidate.engine,
+      );
+      return true;
+    }
 
     final allMarkers = <ChordTimelineMarker>[
       ...?serverResult?.markers,
@@ -574,34 +1011,200 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       beatsPerBar: _beatsPerBar,
     );
 
-    if (estimate == null) return;
+    if (estimate == null) return false;
 
     _applyBpmGridEstimate(
       estimate: estimate,
       sourceName: serverResult != null && offlineResult != null
-          ? 'Server + Offline'
+          ? 'Server + Offline timing'
           : serverResult != null
-              ? 'Server'
-              : 'Offline',
+              ? 'Server timing'
+              : 'Offline timing',
     );
+    return true;
+  }
+
+  _AnalyzerGridCandidate? _bestMetadataCandidateFromDrafts({
+    required _AnalyzerDraftResult? serverResult,
+    required _AnalyzerDraftResult? offlineResult,
+  }) {
+    final candidates = <_AnalyzerGridCandidate>[];
+
+    void addCandidate(_AnalyzerDraftResult? result) {
+      if (result == null) return;
+
+      final estimate = _estimateFromAnalyzerMetadata(
+        detectedBpm: result.detectedBpm,
+        timelineBpm: result.timelineBpm,
+        estimatedBars: result.estimatedBars,
+        durationMs: math.max(result.durationMs, _duration.inMilliseconds),
+        beatsPerBar: _beatsPerBar,
+        confidence: result.gridConfidence,
+      );
+
+      if (estimate == null) return;
+
+      candidates.add(
+        _AnalyzerGridCandidate(
+          sourceName: '${result.source} metadata',
+          estimate: estimate,
+          detectedKey: result.detectedKey,
+          keyConfidence: result.keyConfidence,
+          engine: result.engine,
+        ),
+      );
+    }
+
+    addCandidate(serverResult);
+    addCandidate(offlineResult);
+
+    if (candidates.isEmpty) return null;
+
+    if (candidates.length >= 2) {
+      final first = candidates[0];
+      final second = candidates[1];
+      final bpmGap = (first.estimate.bpm - second.estimate.bpm).abs();
+      final barGap = (first.estimate.barCount - second.estimate.barCount).abs();
+
+      if (bpmGap <= 4.0 && barGap <= 4) {
+        final confidence = math.min(
+          0.99,
+          math.max(first.estimate.confidence, second.estimate.confidence) +
+              0.08,
+        );
+        final mergedBpm = (first.estimate.bpm + second.estimate.bpm) / 2.0;
+        final mergedBars =
+            ((first.estimate.barCount + second.estimate.barCount) / 2).round();
+        final chosenKey = _chooseDetectedKey(first, second);
+
+        return _AnalyzerGridCandidate(
+          sourceName: 'Server + Offline metadata agree',
+          estimate: _BpmGridEstimate(
+            bpm: mergedBpm,
+            barCount: mergedBars,
+            confidence: confidence,
+            score: math.min(first.estimate.score, second.estimate.score),
+          ),
+          detectedKey: chosenKey,
+          keyConfidence: math.max(
+            first.keyConfidence ?? 0.0,
+            second.keyConfidence ?? 0.0,
+          ),
+          engine: [first.engine, second.engine]
+              .whereType<String>()
+              .where((item) => item.trim().isNotEmpty)
+              .join(' + '),
+        );
+      }
+    }
+
+    candidates.sort(
+      (a, b) => b.estimate.confidence.compareTo(a.estimate.confidence),
+    );
+
+    return candidates.first;
+  }
+
+  String? _chooseDetectedKey(
+    _AnalyzerGridCandidate first,
+    _AnalyzerGridCandidate second,
+  ) {
+    final firstKey = first.detectedKey?.trim();
+    final secondKey = second.detectedKey?.trim();
+
+    if (firstKey != null &&
+        firstKey.isNotEmpty &&
+        secondKey != null &&
+        secondKey.isNotEmpty &&
+        firstKey == secondKey) {
+      return firstKey;
+    }
+
+    final firstConfidence = first.keyConfidence ?? 0.0;
+    final secondConfidence = second.keyConfidence ?? 0.0;
+
+    if (firstConfidence >= secondConfidence) return firstKey;
+    return secondKey;
+  }
+
+  _BpmGridEstimate? _estimateFromAnalyzerMetadata({
+    required double? detectedBpm,
+    required double? timelineBpm,
+    required int? estimatedBars,
+    required int durationMs,
+    required int beatsPerBar,
+    required double? confidence,
+  }) {
+    final bpm = _validBpm(timelineBpm) ?? _validBpm(detectedBpm);
+
+    if (bpm == null || beatsPerBar <= 0) return null;
+
+    final barMs = 60000 / bpm * beatsPerBar;
+    final bars = estimatedBars != null && estimatedBars > 0
+        ? estimatedBars
+        : durationMs > 0
+            ? math.max(1, (durationMs / barMs).round()).toInt()
+            : null;
+
+    if (bars == null || bars <= 0) return null;
+
+    final confidenceValue = (confidence ?? 0.78).clamp(0.50, 0.99).toDouble();
+
+    return _BpmGridEstimate(
+      bpm: bpm,
+      barCount: bars.clamp(1, 999).toInt(),
+      confidence: confidenceValue,
+      score: 1.0 - confidenceValue,
+    );
+  }
+
+  double? _validBpm(double? value) {
+    if (value == null || value.isNaN || value.isInfinite) return null;
+    if (value < 30.0 || value > 260.0) return null;
+    return value;
+  }
+
+  double? _percentToRatio(int? value) {
+    if (value == null) return null;
+    return (value / 100.0).clamp(0.0, 1.0).toDouble();
+  }
+
+  double? _safeRatio(double? value) {
+    if (value == null || value.isNaN || value.isInfinite) return null;
+    if (value > 1.0) return (value / 100.0).clamp(0.0, 1.0).toDouble();
+    return value.clamp(0.0, 1.0).toDouble();
   }
 
   void _applyBpmGridEstimate({
     required _BpmGridEstimate estimate,
     required String sourceName,
+    String? detectedKey,
+    double? keyConfidence,
+    String? engine,
   }) {
     if (!mounted) return;
 
     final detectedBars = estimate.barCount.clamp(1, 999).toInt();
+    final cleanKey = detectedKey?.trim();
+    final cleanEngine = engine?.trim();
+    final safeKeyConfidence = _safeRatio(keyConfidence);
 
     setState(() {
       _targetBarCountOverride = detectedBars;
       _detectedBpm = estimate.bpm;
       _detectedBarCount = detectedBars;
+      if (cleanKey != null && cleanKey.isNotEmpty) {
+        _detectedKey = cleanKey;
+        _detectedKeyConfidence = safeKeyConfidence;
+      }
+      if (cleanEngine != null && cleanEngine.isNotEmpty) {
+        _detectedAnalyzerEngine = cleanEngine;
+      }
       _tempoAnalysisMode = _TempoAnalysisMode.original;
       _bpmAnalysisNote =
           '$sourceName detected ${estimate.bpm.toStringAsFixed(1)} BPM • '
-          '$detectedBars bars • ${(estimate.confidence * 100).round()}% grid confidence';
+          '$detectedBars bars • ${(estimate.confidence * 100).round()}% grid confidence'
+          '${cleanKey == null || cleanKey.isEmpty ? '' : ' • key $cleanKey'}';
     });
   }
 
@@ -621,10 +1224,12 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     if (usableTimes.length < 4) {
       final savedBpm = widget.song.bpm <= 0 ? 72.0 : widget.song.bpm.toDouble();
-      final bars = math.max(
-        1,
-        (durationMs / (60000 / savedBpm * beatsPerBar)).round(),
-      ).toInt();
+      final bars = math
+          .max(
+            1,
+            (durationMs / (60000 / savedBpm * beatsPerBar)).round(),
+          )
+          .toInt();
 
       return _BpmGridEstimate(
         bpm: savedBpm,
@@ -668,7 +1273,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         final bars = delta / barMs;
         final barDistance = (bars - bars.round()).abs();
 
-        intervalScore += math.min(beatDistance, barDistance * beatsPerBar * 0.65);
+        intervalScore +=
+            math.min(beatDistance, barDistance * beatsPerBar * 0.65);
         countedIntervals++;
       }
 
@@ -700,7 +1306,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
           familyBonus;
 
       if (best == null || totalScore < best.score) {
-        final confidence = (1.0 - (totalScore * 1.65)).clamp(0.50, 0.99).toDouble();
+        final confidence =
+            (1.0 - (totalScore * 1.65)).clamp(0.50, 0.99).toDouble();
         best = _BpmGridEstimate(
           bpm: bpm,
           barCount: barCount,
@@ -750,16 +1357,28 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         markers: result.markers,
         durationMs: result.durationMs,
         sourceName: 'Server',
+        detectedBpm: result.detectedBpm,
+        timelineBpm: result.timelineBpm,
+        estimatedBars: result.estimatedBars,
+        detectedKey: result.detectedKey,
+        gridConfidence: _percentToRatio(result.beatConfidence),
+        keyConfidence: _percentToRatio(result.keyConfidence),
+        engine: result.engine ?? result.mode,
       );
 
-      final markers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
+      final alignedMarkers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
         markers: result.markers,
-        songKey: widget.song.originalKey,
+        songKey: _analysisKeyGuide,
         bpm: _effectiveBpm.round(),
         beatsPerBar: _beatsPerBar,
         sourceName: 'Server',
         worshipCleanMode: _worshipCleanMode,
       )..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+      final markers = await _applyLearningToAnalyzerMarkers(
+        markers: alignedMarkers,
+        sourceName: 'Server',
+      );
 
       if (markers.isEmpty) {
         if (!mounted) return;
@@ -894,16 +1513,28 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         markers: result.markers,
         durationMs: result.durationMs,
         sourceName: 'Offline',
+        detectedBpm: result.detectedBpm,
+        timelineBpm: result.timelineBpm,
+        estimatedBars: result.estimatedBars,
+        detectedKey: result.detectedKey,
+        gridConfidence: _safeRatio(result.bpmConfidence),
+        keyConfidence: _safeRatio(result.keyConfidence),
+        engine: result.mode,
       );
 
-      final markers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
+      final alignedMarkers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
         markers: result.markers,
-        songKey: widget.song.originalKey,
+        songKey: _analysisKeyGuide,
         bpm: _effectiveBpm.round(),
         beatsPerBar: _beatsPerBar,
         sourceName: 'Offline',
         worshipCleanMode: _worshipCleanMode,
       )..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+      final markers = await _applyLearningToAnalyzerMarkers(
+        markers: alignedMarkers,
+        sourceName: 'Offline',
+      );
 
       if (markers.isEmpty) {
         if (!mounted) return;
@@ -959,8 +1590,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       if (!mounted) return;
 
       setState(() {
-        _analysisError =
-            'Offline analyzer failed.\n\n$error\n\n'
+        _analysisError = 'Offline analyzer failed.\n\n$error\n\n'
             'You can still use manual markers or verified chords.';
         _loading = false;
       });
@@ -975,7 +1605,6 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     }
   }
 
-
   Future<_AnalyzerDraftResult> _runServerAnalyzerDraft() async {
     final service = AudioChordAnalysisService(
       baseUrl: _audioAnalyzerBaseUrl,
@@ -989,6 +1618,13 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       source: 'Server',
       durationMs: result.durationMs,
       markers: markers,
+      detectedBpm: result.detectedBpm,
+      timelineBpm: result.timelineBpm,
+      estimatedBars: result.estimatedBars,
+      detectedKey: result.detectedKey,
+      gridConfidence: _percentToRatio(result.beatConfidence),
+      keyConfidence: _percentToRatio(result.keyConfidence),
+      engine: result.engine ?? result.mode,
     );
   }
 
@@ -1006,6 +1642,13 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       source: 'Offline',
       durationMs: result.durationMs,
       markers: markers,
+      detectedBpm: result.detectedBpm,
+      timelineBpm: result.timelineBpm,
+      estimatedBars: result.estimatedBars,
+      detectedKey: result.detectedKey,
+      gridConfidence: _safeRatio(result.bpmConfidence),
+      keyConfidence: _safeRatio(result.keyConfidence),
+      engine: result.mode,
     );
   }
 
@@ -1094,11 +1737,16 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     final mergedMarkers = ChordAnalysisAlignmentService.mergeBestAccuracy(
       serverMarkers: serverResult?.markers ?? <ChordTimelineMarker>[],
       offlineMarkers: offlineResult?.markers ?? <ChordTimelineMarker>[],
-      songKey: widget.song.originalKey,
+      songKey: _analysisKeyGuide,
       bpm: _effectiveBpm.round(),
       beatsPerBar: _beatsPerBar,
       worshipCleanMode: _worshipCleanMode,
       highConfidence: 90,
+    );
+
+    final learnedMergedMarkers = await _applyLearningToAnalyzerMarkers(
+      markers: mergedMarkers,
+      sourceName: 'Best Accuracy',
     );
 
     final durationMs = math.max(
@@ -1113,12 +1761,11 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
             : 'Offline only';
 
     await _saveAnalyzerOutput(
-      markers: mergedMarkers,
+      markers: learnedMergedMarkers,
       durationMs: durationMs,
       snackbarText:
-          '$sourceText created ${mergedMarkers.length} merged chord block(s).',
-      emptyMessage:
-          '$sourceText finished, but no chord blocks were detected.',
+          '$sourceText created ${learnedMergedMarkers.length} merged chord block(s).',
+      emptyMessage: '$sourceText finished, but no chord blocks were detected.',
       showSnackbar: showSnackbar,
     );
   }
@@ -1161,7 +1808,9 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     setState(() {
       _markers = sortedMarkers;
-      _duration = durationMs > 0 ? Duration(milliseconds: durationMs) : _duration;
+      _verificationStatus = 'Draft timeline • review before verifying';
+      _duration =
+          durationMs > 0 ? Duration(milliseconds: durationMs) : _duration;
       _position = Duration.zero;
       _loopA = null;
       _loopB = null;
@@ -1357,7 +2006,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     final other = chooseServer ? offlineMarker : serverMarker;
     final selectedSource = chooseServer ? 'Server' : 'Offline';
     final otherSource = chooseServer ? 'Offline' : 'Server';
-    final selectedConfidence = chooseServer ? serverConfidence : offlineConfidence;
+    final selectedConfidence =
+        chooseServer ? serverConfidence : offlineConfidence;
     final otherConfidence = chooseServer ? offlineConfidence : serverConfidence;
     final timeMs = ((serverMarker.timeMs + offlineMarker.timeMs) / 2).round();
 
@@ -1373,8 +2023,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       id: 'merged_${widget.song.uid}_$timeMs',
       timeMs: timeMs,
       chord: selected.chord,
-      note:
-          '$label • $otherSource suggested ${other.chord} $otherConfidence%',
+      note: '$label • $otherSource suggested ${other.chord} $otherConfidence%',
     );
   }
 
@@ -1436,7 +2085,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }
 
   bool _sameChordForConsensus(String first, String second) {
-    return _normalizeChordForConsensus(first) == _normalizeChordForConsensus(second);
+    return _normalizeChordForConsensus(first) ==
+        _normalizeChordForConsensus(second);
   }
 
   String _normalizeChordForConsensus(String chord) {
@@ -1591,16 +2241,47 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     return null;
   }
 
-  List<ChordTimelineMarker> _markersForCell({
+  ChordTimelineMarker? _markerForCell({
     required int barIndex,
     required int beatIndex,
   }) {
     final startMs = (barIndex * _barMs + beatIndex * _beatMs).floor();
     final endMs = (barIndex * _barMs + (beatIndex + 1) * _beatMs).floor();
 
-    return _markers.where((marker) {
-      return marker.timeMs >= startMs && marker.timeMs < endMs;
-    }).toList();
+    ChordTimelineMarker? carriedMarker;
+
+    for (final marker in _markers) {
+      if (marker.timeMs >= startMs && marker.timeMs < endMs) {
+        return marker;
+      }
+
+      if (marker.timeMs <= startMs) {
+        carriedMarker = marker;
+        continue;
+      }
+
+      if (marker.timeMs >= endMs) break;
+    }
+
+    // Keep the active chord visible even when the analyzer did not create
+    // an exact marker for this beat cell. This makes the middle/end of long
+    // songs easier to follow without creating fake saved markers.
+    return carriedMarker;
+  }
+
+  bool _cellHasExactMarker({
+    required int barIndex,
+    required int beatIndex,
+  }) {
+    final startMs = (barIndex * _barMs + beatIndex * _beatMs).floor();
+    final endMs = (barIndex * _barMs + (beatIndex + 1) * _beatMs).floor();
+
+    for (final marker in _markers) {
+      if (marker.timeMs >= startMs && marker.timeMs < endMs) return true;
+      if (marker.timeMs >= endMs) break;
+    }
+
+    return false;
   }
 
   void _autoScrollTimeline(Duration position) {
@@ -1697,8 +2378,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     if (result == null) return;
 
+    final markerToAdd = await _learnFromNewVerifiedMarker(result);
+
     setState(() {
-      _markers.add(result);
+      _markers.add(markerToAdd);
       _markers.sort((a, b) => a.timeMs.compareTo(b.timeMs));
     });
 
@@ -1714,11 +2397,16 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     if (result == null) return;
 
+    final markerToSave = await _learnFromMarkerEdit(
+      before: marker,
+      after: result,
+    );
+
     setState(() {
       final index = _markers.indexWhere((item) => item.id == marker.id);
 
       if (index >= 0) {
-        _markers[index] = result;
+        _markers[index] = markerToSave;
       }
 
       _markers.sort((a, b) => a.timeMs.compareTo(b.timeMs));
@@ -1858,6 +2546,11 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                     const SizedBox(height: 6),
                     SegmentedButton<_AnalyzerRunMode>(
                       segments: const [
+                        ButtonSegment(
+                          value: _AnalyzerRunMode.auto,
+                          icon: Icon(Icons.smart_toy_outlined),
+                          label: Text('Auto'),
+                        ),
                         ButtonSegment(
                           value: _AnalyzerRunMode.best,
                           icon: Icon(Icons.auto_awesome),
@@ -2009,7 +2702,9 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     }
 
     if (action == 'reanalyze') {
-      if (analyzerMode == _AnalyzerRunMode.best) {
+      if (analyzerMode == _AnalyzerRunMode.auto) {
+        await _runSmartAutoAnalyzerAndSave(showSnackbar: true);
+      } else if (analyzerMode == _AnalyzerRunMode.best) {
         await _analyzeBestAccuracyAndSave(showSnackbar: true);
       } else if (analyzerMode == _AnalyzerRunMode.offline) {
         await _analyzeOfflineAndSave(showSnackbar: true);
@@ -2451,7 +3146,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     final currentMarker = _currentMarker();
     final nextMarker = _nextMarker();
     final currentChord = _displayChord(currentMarker?.chord ?? '—');
-    final nextChord = nextMarker == null ? '—' : _displayChord(nextMarker.chord);
+    final nextChord =
+        nextMarker == null ? '—' : _displayChord(nextMarker.chord);
 
     return Scaffold(
       resizeToAvoidBottomInset: true,
@@ -2461,10 +3157,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
               title: const Text('Chord Timeline'),
               actions: [
                 IconButton(
-                  tooltip: 'Analyze Best Accuracy: server + offline consensus',
+                  tooltip: 'Auto Best Analyzer',
                   onPressed: _loading
                       ? null
-                      : () => _analyzeBestAccuracyAndSave(showSnackbar: true),
+                      : () => _runSmartAutoAnalyzerAndSave(showSnackbar: true),
                   icon: const Icon(Icons.auto_awesome),
                 ),
                 IconButton(
@@ -2503,6 +3199,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                       _showReanalysisSettingsDialog();
                     }
 
+                    if (value == 'auto_best') {
+                      _runSmartAutoAnalyzerAndSave(showSnackbar: true);
+                    }
+
                     if (value == 'detect_bpm') {
                       _analyzeBpmGridFromAudio(showSnackbar: true);
                     }
@@ -2525,6 +3225,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
                     if (value == 'copy_by_section') {
                       _copyChordsBySection();
+                    }
+
+                    if (value == 'verify_timeline') {
+                      _verifyCurrentTimeline();
                     }
 
                     if (value == 'clear') {
@@ -2553,6 +3257,16 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                           Icon(Icons.speed),
                           SizedBox(width: 12),
                           Text('Analyze BPM / Bars'),
+                        ],
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: 'auto_best',
+                      child: Row(
+                        children: [
+                          Icon(Icons.smart_toy_outlined),
+                          SizedBox(width: 12),
+                          Text('Auto Best Analyzer'),
                         ],
                       ),
                     ),
@@ -2602,6 +3316,16 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                                 ? 'Worship Clean Mode: ON'
                                 : 'Worship Clean Mode: OFF',
                           ),
+                        ],
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: 'verify_timeline',
+                      child: Row(
+                        children: [
+                          Icon(Icons.verified_outlined),
+                          SizedBox(width: 12),
+                          Text('Mark timeline as verified'),
                         ],
                       ),
                     ),
@@ -2830,6 +3554,9 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                           '${_effectiveBpm.round()} BPM',
                           if (_detectedBpm != null)
                             'Detected ${_detectedBpm!.toStringAsFixed(1)}',
+                          if (_detectedKey != null &&
+                              _detectedKey!.trim().isNotEmpty)
+                            'Detected key $_detectedKey',
                           'Meter $_beatsPerBar',
                           '${_totalBars} bars${_targetBarCountOverride == null ? '' : ' target'}',
                           '${_markers.length} blocks',
@@ -3144,10 +3871,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                           alignment: WrapAlignment.center,
                           children: [
                             FilledButton.icon(
-                              onPressed: () =>
-                                  _analyzeBestAccuracyAndSave(showSnackbar: true),
+                              onPressed: () => _runSmartAutoAnalyzerAndSave(
+                                  showSnackbar: true),
                               icon: const Icon(Icons.auto_awesome),
-                              label: const Text('Best Accuracy'),
+                              label: const Text('Auto Best'),
                             ),
                             FilledButton.tonalIcon(
                               onPressed: () =>
@@ -3205,19 +3932,22 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
           ),
           Row(
             children: List.generate(_beatsPerBar, (beatIndex) {
-              final cellMarkers = _markersForCell(
+              final marker = _markerForCell(
+                barIndex: barIndex,
+                beatIndex: beatIndex,
+              );
+              final exactMarker = _cellHasExactMarker(
                 barIndex: barIndex,
                 beatIndex: beatIndex,
               );
 
-              final marker = cellMarkers.isEmpty ? null : cellMarkers.first;
               final displayMarker = marker == null
                   ? null
                   : ChordTimelineMarker(
                       id: marker.id,
                       timeMs: marker.timeMs,
                       chord: _displayChord(marker.chord),
-                      note: marker.note,
+                      note: exactMarker ? marker.note : 'continued',
                     );
               final isCurrentBeat =
                   barIndex == _currentBar && beatIndex == _currentBeat;
@@ -3230,16 +3960,14 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                   child: _TimelineBeatCell(
                     marker: displayMarker,
                     selected: isCurrentBeat,
-                    onTap: marker == null
-                        ? () {
-                            final timeMs =
-                                (barIndex * _barMs + beatIndex * _beatMs)
-                                    .round();
+                    carried: marker != null && !exactMarker,
+                    onTap: () {
+                      final timeMs =
+                          (barIndex * _barMs + beatIndex * _beatMs).round();
 
-                            _seekTo(Duration(milliseconds: timeMs));
-                          }
-                        : () => _seekToMarker(marker),
-                    onLongPress: marker == null
+                      _seekTo(Duration(milliseconds: timeMs));
+                    },
+                    onLongPress: marker == null || !exactMarker
                         ? null
                         : () {
                             _editMarker(marker);
@@ -3315,8 +4043,9 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(14),
-                        color:
-                            Theme.of(context).colorScheme.surfaceContainerHighest,
+                        color: Theme.of(context)
+                            .colorScheme
+                            .surfaceContainerHighest,
                       ),
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
@@ -3535,9 +4264,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
               visualDensity: VisualDensity.compact,
               padding: const EdgeInsets.symmetric(horizontal: 8),
             ),
-            onPressed: _targetBarCountOverride == null
-                ? null
-                : _clearTargetBarCount,
+            onPressed:
+                _targetBarCountOverride == null ? null : _clearTargetBarCount,
             child: const Text('Auto'),
           ),
         ],
@@ -3546,8 +4274,14 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }
 
   Widget _buildBpmAnalysisCard() {
-    final detectedText = _bpmAnalysisNote ??
-        'Auto-detects BPM/grid from analyzer timing before aligning chords.';
+    final detectedText = _bpmAnalysisNote == null
+        ? 'Auto-detects BPM/grid from analyzer metadata before aligning chords.'
+        : [
+            _bpmAnalysisNote!,
+            if (_detectedAnalyzerEngine != null &&
+                _detectedAnalyzerEngine!.trim().isNotEmpty)
+              'Engine: $_detectedAnalyzerEngine',
+          ].join(' • ');
 
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
@@ -3640,9 +4374,269 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     );
   }
 
+  Widget _buildLearningMemoryCard() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: Theme.of(context).colorScheme.tertiaryContainer,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.psychology_alt_outlined,
+                size: 20,
+                color: Theme.of(context).colorScheme.onTertiaryContainer,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Learning Memory',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w900,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onTertiaryContainer,
+                          ),
+                    ),
+                    Text(
+                      '$_learningSampleCount saved sample(s) • $_learningSuggestionCount applied suggestion(s)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onTertiaryContainer,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 32,
+                  child: FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed:
+                        _loading ? null : _applyLearningToCurrentTimeline,
+                    icon: const Icon(Icons.auto_fix_high, size: 16),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('Apply'),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: SizedBox(
+                  height: 32,
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: _learningSampleCount <= 0 || _loading
+                        ? null
+                        : _clearLearningMemory,
+                    icon: const Icon(Icons.delete_outline, size: 16),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('Clear'),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAutoAnalyzerCard() {
+    final verifiedText = _markers.isEmpty
+        ? 'No timeline yet'
+        : '$_verifiedBlockCount/${_markers.length} verified blocks';
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: Theme.of(context).colorScheme.primaryContainer,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.smart_toy_outlined,
+                size: 20,
+                color: Theme.of(context).colorScheme.onPrimaryContainer,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Smart Auto Analyzer',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w900,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onPrimaryContainer,
+                          ),
+                    ),
+                    Text(
+                      '$_autoAnalyzerStatus • $verifiedText',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onPrimaryContainer,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 32,
+                  child: FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: _loading
+                        ? null
+                        : () =>
+                            _runSmartAutoAnalyzerAndSave(showSnackbar: true),
+                    icon: const Icon(Icons.auto_awesome, size: 16),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('Auto Best'),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: SizedBox(
+                  height: 32,
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: _loading || _markers.isEmpty
+                        ? null
+                        : _verifyCurrentTimeline,
+                    icon: const Icon(Icons.verified_outlined, size: 16),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('Verify'),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Icon(
+                _lastServerAvailable ? Icons.cloud_done : Icons.cloud_off,
+                size: 15,
+                color: Theme.of(context).colorScheme.onPrimaryContainer,
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  _lastServerAvailable
+                      ? 'Server ready'
+                      : 'Server not checked/offline',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      ),
+                ),
+              ),
+              Icon(
+                _lastOfflineAvailable
+                    ? Icons.phone_android
+                    : Icons.phone_disabled,
+                size: 15,
+                color: Theme.of(context).colorScheme.onPrimaryContainer,
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  _lastOfflineAvailable
+                      ? 'Offline ready'
+                      : 'Offline unavailable here',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      ),
+                ),
+              ),
+            ],
+          ),
+          if (_verificationStatus.trim().isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                _verificationStatus,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w800,
+                      color: Theme.of(context).colorScheme.onPrimaryContainer,
+                    ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildSettingsPanel() {
     return SizedBox(
-      height: 278,
+      height: 328,
       child: Card(
         margin: const EdgeInsets.fromLTRB(8, 0, 8, 6),
         child: ListView(
@@ -3654,7 +4648,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Yamaha-style Play Settings',
+                    'Detailed Play Settings',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -3676,8 +4670,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                 ),
               ],
             ),
+            _buildAutoAnalyzerCard(),
             _buildTimelineBarsRow(),
             _buildBpmAnalysisCard(),
+            _buildLearningMemoryCard(),
             _buildSliderRow(
               icon: Icons.volume_up,
               label: 'Volume',
@@ -3749,11 +4745,12 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   visualDensity: VisualDensity.compact,
                 ),
-                onPressed: () => _analyzeBestAccuracyAndSave(showSnackbar: true),
+                onPressed: () =>
+                    _runSmartAutoAnalyzerAndSave(showSnackbar: true),
                 icon: const Icon(Icons.auto_awesome, size: 18),
                 label: const FittedBox(
                   fit: BoxFit.scaleDown,
-                  child: Text('Analyze Best Accuracy: Server + Offline'),
+                  child: Text('Auto Best Analyzer'),
                 ),
               ),
             ),
@@ -4041,17 +5038,46 @@ class _CopiedChordSection {
   final List<List<String>> rows = <List<String>>[];
 }
 
-
 class _AnalyzerDraftResult {
   const _AnalyzerDraftResult({
     required this.source,
     required this.durationMs,
     required this.markers,
+    this.detectedBpm,
+    this.timelineBpm,
+    this.estimatedBars,
+    this.detectedKey,
+    this.gridConfidence,
+    this.keyConfidence,
+    this.engine,
   });
 
   final String source;
   final int durationMs;
   final List<ChordTimelineMarker> markers;
+  final double? detectedBpm;
+  final double? timelineBpm;
+  final int? estimatedBars;
+  final String? detectedKey;
+  final double? gridConfidence;
+  final double? keyConfidence;
+  final String? engine;
+}
+
+class _AnalyzerGridCandidate {
+  const _AnalyzerGridCandidate({
+    required this.sourceName,
+    required this.estimate,
+    required this.detectedKey,
+    required this.keyConfidence,
+    required this.engine,
+  });
+
+  final String sourceName;
+  final _BpmGridEstimate estimate;
+  final String? detectedKey;
+  final double? keyConfidence;
+  final String? engine;
 }
 
 class _BpmGridEstimate {
@@ -4214,6 +5240,20 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
     }
   }
 
+  void _saveAsVerified() {
+    final clean = _noteController.text.trim();
+    final lower = clean.toLowerCase();
+
+    if (lower.contains('verified 99%')) {
+      _save();
+      return;
+    }
+
+    _noteController.text =
+        clean.isEmpty ? 'Verified 99%' : '$clean • Verified 99%';
+    _save();
+  }
+
   void _save() {
     final chord = _chordController.text.trim();
 
@@ -4343,6 +5383,12 @@ class _MarkerEditorPageState extends State<_MarkerEditorPage> {
                     icon: const Icon(Icons.save),
                     label: const Text('Save marker'),
                   ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: _saveAsVerified,
+                    icon: const Icon(Icons.verified_outlined),
+                    label: const Text('Save as Verified 99%'),
+                  ),
                 ],
               ),
             ),
@@ -4364,12 +5410,14 @@ class _TimelineBeatCell extends StatelessWidget {
   const _TimelineBeatCell({
     required this.marker,
     required this.selected,
+    required this.carried,
     required this.onTap,
     required this.onLongPress,
   });
 
   final ChordTimelineMarker? marker;
   final bool selected;
+  final bool carried;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
 
@@ -4386,7 +5434,9 @@ class _TimelineBeatCell extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(8, 5, 8, 5),
         decoration: BoxDecoration(
           color: hasMarker
-              ? const Color(0xFF73511F)
+              ? carried
+                  ? const Color(0xFF4A3921)
+                  : const Color(0xFF73511F)
               : colorScheme.surfaceContainerHighest,
           border: Border.all(
             width: selected ? 3 : 1,
@@ -4416,8 +5466,8 @@ class _TimelineBeatCell extends StatelessWidget {
                         marker!.note,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
+                        style: TextStyle(
+                          color: carried ? Colors.white70 : Colors.white,
                           fontSize: 11,
                         ),
                       ),
@@ -5024,184 +6074,184 @@ class _GuitarChordDiagram extends StatelessWidget {
   final String note;
   final int capo;
 
-    static const Map<String, _GuitarChordShape> _shapes = {
-      // C family
-      'C': _GuitarChordShape(frets: [-1, 3, 2, 0, 1, 0]),
-      'Cm': _GuitarChordShape(frets: [-1, 3, 5, 5, 4, 3], baseFret: 3),
-      'C7': _GuitarChordShape(frets: [-1, 3, 2, 3, 1, 0]),
-      'Cm7': _GuitarChordShape(frets: [-1, 3, 5, 3, 4, 3], baseFret: 3),
-      'Cmaj7': _GuitarChordShape(frets: [-1, 3, 2, 0, 0, 0]),
-      'Csus2': _GuitarChordShape(frets: [-1, 3, 0, 0, 1, 3]),
-      'Csus4': _GuitarChordShape(frets: [-1, 3, 3, 0, 1, 1]),
-      'Cadd9': _GuitarChordShape(frets: [-1, 3, 2, 0, 3, 0]),
-      'C5': _GuitarChordShape(frets: [-1, 3, 5, 5, -1, -1], baseFret: 3),
+  static const Map<String, _GuitarChordShape> _shapes = {
+    // C family
+    'C': _GuitarChordShape(frets: [-1, 3, 2, 0, 1, 0]),
+    'Cm': _GuitarChordShape(frets: [-1, 3, 5, 5, 4, 3], baseFret: 3),
+    'C7': _GuitarChordShape(frets: [-1, 3, 2, 3, 1, 0]),
+    'Cm7': _GuitarChordShape(frets: [-1, 3, 5, 3, 4, 3], baseFret: 3),
+    'Cmaj7': _GuitarChordShape(frets: [-1, 3, 2, 0, 0, 0]),
+    'Csus2': _GuitarChordShape(frets: [-1, 3, 0, 0, 1, 3]),
+    'Csus4': _GuitarChordShape(frets: [-1, 3, 3, 0, 1, 1]),
+    'Cadd9': _GuitarChordShape(frets: [-1, 3, 2, 0, 3, 0]),
+    'C5': _GuitarChordShape(frets: [-1, 3, 5, 5, -1, -1], baseFret: 3),
 
-      'C#': _GuitarChordShape(frets: [-1, 4, 6, 6, 6, 4], baseFret: 4),
-      'C#m': _GuitarChordShape(frets: [-1, 4, 6, 6, 5, 4], baseFret: 4),
-      'C#7': _GuitarChordShape(frets: [-1, 4, 6, 4, 6, 4], baseFret: 4),
-      'C#m7': _GuitarChordShape(frets: [-1, 4, 6, 4, 5, 4], baseFret: 4),
-      'C#maj7': _GuitarChordShape(frets: [-1, 4, 6, 5, 6, 4], baseFret: 4),
-      'C#sus2': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
-      'C#sus4': _GuitarChordShape(frets: [-1, 4, 6, 6, 7, 4], baseFret: 4),
-      'C#add9': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
-      'C#5': _GuitarChordShape(frets: [-1, 4, 6, 6, -1, -1], baseFret: 4),
+    'C#': _GuitarChordShape(frets: [-1, 4, 6, 6, 6, 4], baseFret: 4),
+    'C#m': _GuitarChordShape(frets: [-1, 4, 6, 6, 5, 4], baseFret: 4),
+    'C#7': _GuitarChordShape(frets: [-1, 4, 6, 4, 6, 4], baseFret: 4),
+    'C#m7': _GuitarChordShape(frets: [-1, 4, 6, 4, 5, 4], baseFret: 4),
+    'C#maj7': _GuitarChordShape(frets: [-1, 4, 6, 5, 6, 4], baseFret: 4),
+    'C#sus2': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
+    'C#sus4': _GuitarChordShape(frets: [-1, 4, 6, 6, 7, 4], baseFret: 4),
+    'C#add9': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
+    'C#5': _GuitarChordShape(frets: [-1, 4, 6, 6, -1, -1], baseFret: 4),
 
-      'Db': _GuitarChordShape(frets: [-1, 4, 6, 6, 6, 4], baseFret: 4),
-      'Dbm': _GuitarChordShape(frets: [-1, 4, 6, 6, 5, 4], baseFret: 4),
-      'Db7': _GuitarChordShape(frets: [-1, 4, 6, 4, 6, 4], baseFret: 4),
-      'Dbm7': _GuitarChordShape(frets: [-1, 4, 6, 4, 5, 4], baseFret: 4),
-      'Dbmaj7': _GuitarChordShape(frets: [-1, 4, 6, 5, 6, 4], baseFret: 4),
-      'Dbsus2': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
-      'Dbsus4': _GuitarChordShape(frets: [-1, 4, 6, 6, 7, 4], baseFret: 4),
-      'Dbadd9': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
-      'Db5': _GuitarChordShape(frets: [-1, 4, 6, 6, -1, -1], baseFret: 4),
+    'Db': _GuitarChordShape(frets: [-1, 4, 6, 6, 6, 4], baseFret: 4),
+    'Dbm': _GuitarChordShape(frets: [-1, 4, 6, 6, 5, 4], baseFret: 4),
+    'Db7': _GuitarChordShape(frets: [-1, 4, 6, 4, 6, 4], baseFret: 4),
+    'Dbm7': _GuitarChordShape(frets: [-1, 4, 6, 4, 5, 4], baseFret: 4),
+    'Dbmaj7': _GuitarChordShape(frets: [-1, 4, 6, 5, 6, 4], baseFret: 4),
+    'Dbsus2': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
+    'Dbsus4': _GuitarChordShape(frets: [-1, 4, 6, 6, 7, 4], baseFret: 4),
+    'Dbadd9': _GuitarChordShape(frets: [-1, 4, 6, 6, 4, 4], baseFret: 4),
+    'Db5': _GuitarChordShape(frets: [-1, 4, 6, 6, -1, -1], baseFret: 4),
 
-      // D family
-      'D': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 2]),
-      'Dm': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 1]),
-      'D7': _GuitarChordShape(frets: [-1, -1, 0, 2, 1, 2]),
-      'Dm7': _GuitarChordShape(frets: [-1, -1, 0, 2, 1, 1]),
-      'Dmaj7': _GuitarChordShape(frets: [-1, -1, 0, 2, 2, 2]),
-      'Dsus2': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 0]),
-      'Dsus4': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 3]),
-      'Dadd9': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 0]),
-      'D5': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, -1]),
+    // D family
+    'D': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 2]),
+    'Dm': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 1]),
+    'D7': _GuitarChordShape(frets: [-1, -1, 0, 2, 1, 2]),
+    'Dm7': _GuitarChordShape(frets: [-1, -1, 0, 2, 1, 1]),
+    'Dmaj7': _GuitarChordShape(frets: [-1, -1, 0, 2, 2, 2]),
+    'Dsus2': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 0]),
+    'Dsus4': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 3]),
+    'Dadd9': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, 0]),
+    'D5': _GuitarChordShape(frets: [-1, -1, 0, 2, 3, -1]),
 
-      'D#': _GuitarChordShape(frets: [-1, 6, 8, 8, 8, 6], baseFret: 6),
-      'D#m': _GuitarChordShape(frets: [-1, 6, 8, 8, 7, 6], baseFret: 6),
-      'D#7': _GuitarChordShape(frets: [-1, 6, 8, 6, 8, 6], baseFret: 6),
-      'D#m7': _GuitarChordShape(frets: [-1, 6, 8, 6, 7, 6], baseFret: 6),
-      'D#maj7': _GuitarChordShape(frets: [-1, 6, 8, 7, 8, 6], baseFret: 6),
-      'D#sus2': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
-      'D#sus4': _GuitarChordShape(frets: [-1, 6, 8, 8, 9, 6], baseFret: 6),
-      'D#add9': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
-      'D#5': _GuitarChordShape(frets: [-1, 6, 8, 8, -1, -1], baseFret: 6),
+    'D#': _GuitarChordShape(frets: [-1, 6, 8, 8, 8, 6], baseFret: 6),
+    'D#m': _GuitarChordShape(frets: [-1, 6, 8, 8, 7, 6], baseFret: 6),
+    'D#7': _GuitarChordShape(frets: [-1, 6, 8, 6, 8, 6], baseFret: 6),
+    'D#m7': _GuitarChordShape(frets: [-1, 6, 8, 6, 7, 6], baseFret: 6),
+    'D#maj7': _GuitarChordShape(frets: [-1, 6, 8, 7, 8, 6], baseFret: 6),
+    'D#sus2': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
+    'D#sus4': _GuitarChordShape(frets: [-1, 6, 8, 8, 9, 6], baseFret: 6),
+    'D#add9': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
+    'D#5': _GuitarChordShape(frets: [-1, 6, 8, 8, -1, -1], baseFret: 6),
 
-      'Eb': _GuitarChordShape(frets: [-1, 6, 8, 8, 8, 6], baseFret: 6),
-      'Ebm': _GuitarChordShape(frets: [-1, 6, 8, 8, 7, 6], baseFret: 6),
-      'Eb7': _GuitarChordShape(frets: [-1, 6, 8, 6, 8, 6], baseFret: 6),
-      'Ebm7': _GuitarChordShape(frets: [-1, 6, 8, 6, 7, 6], baseFret: 6),
-      'Ebmaj7': _GuitarChordShape(frets: [-1, 6, 8, 7, 8, 6], baseFret: 6),
-      'Ebsus2': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
-      'Ebsus4': _GuitarChordShape(frets: [-1, 6, 8, 8, 9, 6], baseFret: 6),
-      'Ebadd9': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
-      'Eb5': _GuitarChordShape(frets: [-1, 6, 8, 8, -1, -1], baseFret: 6),
+    'Eb': _GuitarChordShape(frets: [-1, 6, 8, 8, 8, 6], baseFret: 6),
+    'Ebm': _GuitarChordShape(frets: [-1, 6, 8, 8, 7, 6], baseFret: 6),
+    'Eb7': _GuitarChordShape(frets: [-1, 6, 8, 6, 8, 6], baseFret: 6),
+    'Ebm7': _GuitarChordShape(frets: [-1, 6, 8, 6, 7, 6], baseFret: 6),
+    'Ebmaj7': _GuitarChordShape(frets: [-1, 6, 8, 7, 8, 6], baseFret: 6),
+    'Ebsus2': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
+    'Ebsus4': _GuitarChordShape(frets: [-1, 6, 8, 8, 9, 6], baseFret: 6),
+    'Ebadd9': _GuitarChordShape(frets: [-1, 6, 8, 8, 6, 6], baseFret: 6),
+    'Eb5': _GuitarChordShape(frets: [-1, 6, 8, 8, -1, -1], baseFret: 6),
 
-      // E family
-      'E': _GuitarChordShape(frets: [0, 2, 2, 1, 0, 0]),
-      'Em': _GuitarChordShape(frets: [0, 2, 2, 0, 0, 0]),
-      'E7': _GuitarChordShape(frets: [0, 2, 0, 1, 0, 0]),
-      'Em7': _GuitarChordShape(frets: [0, 2, 2, 0, 3, 0]),
-      'Emaj7': _GuitarChordShape(frets: [0, 2, 1, 1, 0, 0]),
-      'Esus2': _GuitarChordShape(frets: [0, 2, 4, 4, 0, 0]),
-      'Esus4': _GuitarChordShape(frets: [0, 2, 2, 2, 0, 0]),
-      'Eadd9': _GuitarChordShape(frets: [0, 2, 2, 1, 0, 2]),
-      'E5': _GuitarChordShape(frets: [0, 2, 2, -1, -1, -1]),
+    // E family
+    'E': _GuitarChordShape(frets: [0, 2, 2, 1, 0, 0]),
+    'Em': _GuitarChordShape(frets: [0, 2, 2, 0, 0, 0]),
+    'E7': _GuitarChordShape(frets: [0, 2, 0, 1, 0, 0]),
+    'Em7': _GuitarChordShape(frets: [0, 2, 2, 0, 3, 0]),
+    'Emaj7': _GuitarChordShape(frets: [0, 2, 1, 1, 0, 0]),
+    'Esus2': _GuitarChordShape(frets: [0, 2, 4, 4, 0, 0]),
+    'Esus4': _GuitarChordShape(frets: [0, 2, 2, 2, 0, 0]),
+    'Eadd9': _GuitarChordShape(frets: [0, 2, 2, 1, 0, 2]),
+    'E5': _GuitarChordShape(frets: [0, 2, 2, -1, -1, -1]),
 
-      // F family
-      'F': _GuitarChordShape(frets: [1, 3, 3, 2, 1, 1]),
-      'Fm': _GuitarChordShape(frets: [1, 3, 3, 1, 1, 1]),
-      'F7': _GuitarChordShape(frets: [1, 3, 1, 2, 1, 1]),
-      'Fm7': _GuitarChordShape(frets: [1, 3, 1, 1, 1, 1]),
-      'Fmaj7': _GuitarChordShape(frets: [-1, -1, 3, 2, 1, 0]),
-      'Fsus2': _GuitarChordShape(frets: [1, 3, 3, 0, 1, 1]),
-      'Fsus4': _GuitarChordShape(frets: [1, 3, 3, 3, 1, 1]),
-      'Fadd9': _GuitarChordShape(frets: [1, 3, 3, 2, 1, 3]),
-      'F5': _GuitarChordShape(frets: [1, 3, 3, -1, -1, -1]),
+    // F family
+    'F': _GuitarChordShape(frets: [1, 3, 3, 2, 1, 1]),
+    'Fm': _GuitarChordShape(frets: [1, 3, 3, 1, 1, 1]),
+    'F7': _GuitarChordShape(frets: [1, 3, 1, 2, 1, 1]),
+    'Fm7': _GuitarChordShape(frets: [1, 3, 1, 1, 1, 1]),
+    'Fmaj7': _GuitarChordShape(frets: [-1, -1, 3, 2, 1, 0]),
+    'Fsus2': _GuitarChordShape(frets: [1, 3, 3, 0, 1, 1]),
+    'Fsus4': _GuitarChordShape(frets: [1, 3, 3, 3, 1, 1]),
+    'Fadd9': _GuitarChordShape(frets: [1, 3, 3, 2, 1, 3]),
+    'F5': _GuitarChordShape(frets: [1, 3, 3, -1, -1, -1]),
 
-      'F#': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 2], baseFret: 2),
-      'F#m': _GuitarChordShape(frets: [2, 4, 4, 2, 2, 2], baseFret: 2),
-      'F#7': _GuitarChordShape(frets: [2, 4, 2, 3, 2, 2], baseFret: 2),
-      'F#m7': _GuitarChordShape(frets: [2, 4, 2, 2, 2, 2], baseFret: 2),
-      'F#maj7': _GuitarChordShape(frets: [2, 4, 3, 3, 2, 2], baseFret: 2),
-      'F#sus2': _GuitarChordShape(frets: [2, 4, 4, 1, 2, 2], baseFret: 2),
-      'F#sus4': _GuitarChordShape(frets: [2, 4, 4, 4, 2, 2], baseFret: 2),
-      'F#add9': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 4], baseFret: 2),
-      'F#5': _GuitarChordShape(frets: [2, 4, 4, -1, -1, -1], baseFret: 2),
+    'F#': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 2], baseFret: 2),
+    'F#m': _GuitarChordShape(frets: [2, 4, 4, 2, 2, 2], baseFret: 2),
+    'F#7': _GuitarChordShape(frets: [2, 4, 2, 3, 2, 2], baseFret: 2),
+    'F#m7': _GuitarChordShape(frets: [2, 4, 2, 2, 2, 2], baseFret: 2),
+    'F#maj7': _GuitarChordShape(frets: [2, 4, 3, 3, 2, 2], baseFret: 2),
+    'F#sus2': _GuitarChordShape(frets: [2, 4, 4, 1, 2, 2], baseFret: 2),
+    'F#sus4': _GuitarChordShape(frets: [2, 4, 4, 4, 2, 2], baseFret: 2),
+    'F#add9': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 4], baseFret: 2),
+    'F#5': _GuitarChordShape(frets: [2, 4, 4, -1, -1, -1], baseFret: 2),
 
-      'Gb': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 2], baseFret: 2),
-      'Gbm': _GuitarChordShape(frets: [2, 4, 4, 2, 2, 2], baseFret: 2),
-      'Gb7': _GuitarChordShape(frets: [2, 4, 2, 3, 2, 2], baseFret: 2),
-      'Gbm7': _GuitarChordShape(frets: [2, 4, 2, 2, 2, 2], baseFret: 2),
-      'Gbmaj7': _GuitarChordShape(frets: [2, 4, 3, 3, 2, 2], baseFret: 2),
-      'Gbsus2': _GuitarChordShape(frets: [2, 4, 4, 1, 2, 2], baseFret: 2),
-      'Gbsus4': _GuitarChordShape(frets: [2, 4, 4, 4, 2, 2], baseFret: 2),
-      'Gbadd9': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 4], baseFret: 2),
-      'Gb5': _GuitarChordShape(frets: [2, 4, 4, -1, -1, -1], baseFret: 2),
+    'Gb': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 2], baseFret: 2),
+    'Gbm': _GuitarChordShape(frets: [2, 4, 4, 2, 2, 2], baseFret: 2),
+    'Gb7': _GuitarChordShape(frets: [2, 4, 2, 3, 2, 2], baseFret: 2),
+    'Gbm7': _GuitarChordShape(frets: [2, 4, 2, 2, 2, 2], baseFret: 2),
+    'Gbmaj7': _GuitarChordShape(frets: [2, 4, 3, 3, 2, 2], baseFret: 2),
+    'Gbsus2': _GuitarChordShape(frets: [2, 4, 4, 1, 2, 2], baseFret: 2),
+    'Gbsus4': _GuitarChordShape(frets: [2, 4, 4, 4, 2, 2], baseFret: 2),
+    'Gbadd9': _GuitarChordShape(frets: [2, 4, 4, 3, 2, 4], baseFret: 2),
+    'Gb5': _GuitarChordShape(frets: [2, 4, 4, -1, -1, -1], baseFret: 2),
 
-      // G family
-      'G': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 3]),
-      'Gm': _GuitarChordShape(frets: [3, 5, 5, 3, 3, 3], baseFret: 3),
-      'G7': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 1]),
-      'Gm7': _GuitarChordShape(frets: [3, 5, 3, 3, 3, 3], baseFret: 3),
-      'Gmaj7': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 2]),
-      'Gsus2': _GuitarChordShape(frets: [3, 0, 0, 0, 3, 3]),
-      'Gsus4': _GuitarChordShape(frets: [3, 3, 0, 0, 1, 3]),
-      'Gadd9': _GuitarChordShape(frets: [3, 2, 0, 2, 0, 3]),
-      'G5': _GuitarChordShape(frets: [3, 5, 5, -1, -1, -1], baseFret: 3),
+    // G family
+    'G': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 3]),
+    'Gm': _GuitarChordShape(frets: [3, 5, 5, 3, 3, 3], baseFret: 3),
+    'G7': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 1]),
+    'Gm7': _GuitarChordShape(frets: [3, 5, 3, 3, 3, 3], baseFret: 3),
+    'Gmaj7': _GuitarChordShape(frets: [3, 2, 0, 0, 0, 2]),
+    'Gsus2': _GuitarChordShape(frets: [3, 0, 0, 0, 3, 3]),
+    'Gsus4': _GuitarChordShape(frets: [3, 3, 0, 0, 1, 3]),
+    'Gadd9': _GuitarChordShape(frets: [3, 2, 0, 2, 0, 3]),
+    'G5': _GuitarChordShape(frets: [3, 5, 5, -1, -1, -1], baseFret: 3),
 
-      'G#': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 4], baseFret: 4),
-      'G#m': _GuitarChordShape(frets: [4, 6, 6, 4, 4, 4], baseFret: 4),
-      'G#7': _GuitarChordShape(frets: [4, 6, 4, 5, 4, 4], baseFret: 4),
-      'G#m7': _GuitarChordShape(frets: [4, 6, 4, 4, 4, 4], baseFret: 4),
-      'G#maj7': _GuitarChordShape(frets: [4, 6, 5, 5, 4, 4], baseFret: 4),
-      'G#sus2': _GuitarChordShape(frets: [4, 6, 6, 3, 4, 4], baseFret: 4),
-      'G#sus4': _GuitarChordShape(frets: [4, 6, 6, 6, 4, 4], baseFret: 4),
-      'G#add9': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 6], baseFret: 4),
-      'G#5': _GuitarChordShape(frets: [4, 6, 6, -1, -1, -1], baseFret: 4),
+    'G#': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 4], baseFret: 4),
+    'G#m': _GuitarChordShape(frets: [4, 6, 6, 4, 4, 4], baseFret: 4),
+    'G#7': _GuitarChordShape(frets: [4, 6, 4, 5, 4, 4], baseFret: 4),
+    'G#m7': _GuitarChordShape(frets: [4, 6, 4, 4, 4, 4], baseFret: 4),
+    'G#maj7': _GuitarChordShape(frets: [4, 6, 5, 5, 4, 4], baseFret: 4),
+    'G#sus2': _GuitarChordShape(frets: [4, 6, 6, 3, 4, 4], baseFret: 4),
+    'G#sus4': _GuitarChordShape(frets: [4, 6, 6, 6, 4, 4], baseFret: 4),
+    'G#add9': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 6], baseFret: 4),
+    'G#5': _GuitarChordShape(frets: [4, 6, 6, -1, -1, -1], baseFret: 4),
 
-      'Ab': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 4], baseFret: 4),
-      'Abm': _GuitarChordShape(frets: [4, 6, 6, 4, 4, 4], baseFret: 4),
-      'Ab7': _GuitarChordShape(frets: [4, 6, 4, 5, 4, 4], baseFret: 4),
-      'Abm7': _GuitarChordShape(frets: [4, 6, 4, 4, 4, 4], baseFret: 4),
-      'Abmaj7': _GuitarChordShape(frets: [4, 6, 5, 5, 4, 4], baseFret: 4),
-      'Absus2': _GuitarChordShape(frets: [4, 6, 6, 3, 4, 4], baseFret: 4),
-      'Absus4': _GuitarChordShape(frets: [4, 6, 6, 6, 4, 4], baseFret: 4),
-      'Abadd9': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 6], baseFret: 4),
-      'Ab5': _GuitarChordShape(frets: [4, 6, 6, -1, -1, -1], baseFret: 4),
+    'Ab': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 4], baseFret: 4),
+    'Abm': _GuitarChordShape(frets: [4, 6, 6, 4, 4, 4], baseFret: 4),
+    'Ab7': _GuitarChordShape(frets: [4, 6, 4, 5, 4, 4], baseFret: 4),
+    'Abm7': _GuitarChordShape(frets: [4, 6, 4, 4, 4, 4], baseFret: 4),
+    'Abmaj7': _GuitarChordShape(frets: [4, 6, 5, 5, 4, 4], baseFret: 4),
+    'Absus2': _GuitarChordShape(frets: [4, 6, 6, 3, 4, 4], baseFret: 4),
+    'Absus4': _GuitarChordShape(frets: [4, 6, 6, 6, 4, 4], baseFret: 4),
+    'Abadd9': _GuitarChordShape(frets: [4, 6, 6, 5, 4, 6], baseFret: 4),
+    'Ab5': _GuitarChordShape(frets: [4, 6, 6, -1, -1, -1], baseFret: 4),
 
-      // A family
-      'A': _GuitarChordShape(frets: [-1, 0, 2, 2, 2, 0]),
-      'Am': _GuitarChordShape(frets: [-1, 0, 2, 2, 1, 0]),
-      'A7': _GuitarChordShape(frets: [-1, 0, 2, 0, 2, 0]),
-      'Am7': _GuitarChordShape(frets: [-1, 0, 2, 0, 1, 0]),
-      'Amaj7': _GuitarChordShape(frets: [-1, 0, 2, 1, 2, 0]),
-      'Asus2': _GuitarChordShape(frets: [-1, 0, 2, 2, 0, 0]),
-      'Asus4': _GuitarChordShape(frets: [-1, 0, 2, 2, 3, 0]),
-      'Aadd9': _GuitarChordShape(frets: [-1, 0, 2, 4, 2, 0]),
-      'A5': _GuitarChordShape(frets: [-1, 0, 2, 2, -1, -1]),
+    // A family
+    'A': _GuitarChordShape(frets: [-1, 0, 2, 2, 2, 0]),
+    'Am': _GuitarChordShape(frets: [-1, 0, 2, 2, 1, 0]),
+    'A7': _GuitarChordShape(frets: [-1, 0, 2, 0, 2, 0]),
+    'Am7': _GuitarChordShape(frets: [-1, 0, 2, 0, 1, 0]),
+    'Amaj7': _GuitarChordShape(frets: [-1, 0, 2, 1, 2, 0]),
+    'Asus2': _GuitarChordShape(frets: [-1, 0, 2, 2, 0, 0]),
+    'Asus4': _GuitarChordShape(frets: [-1, 0, 2, 2, 3, 0]),
+    'Aadd9': _GuitarChordShape(frets: [-1, 0, 2, 4, 2, 0]),
+    'A5': _GuitarChordShape(frets: [-1, 0, 2, 2, -1, -1]),
 
-      'A#': _GuitarChordShape(frets: [-1, 1, 3, 3, 3, 1], baseFret: 1),
-      'A#m': _GuitarChordShape(frets: [-1, 1, 3, 3, 2, 1], baseFret: 1),
-      'A#7': _GuitarChordShape(frets: [-1, 1, 3, 1, 3, 1], baseFret: 1),
-      'A#m7': _GuitarChordShape(frets: [-1, 1, 3, 1, 2, 1], baseFret: 1),
-      'A#maj7': _GuitarChordShape(frets: [-1, 1, 3, 2, 3, 1], baseFret: 1),
-      'A#sus2': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
-      'A#sus4': _GuitarChordShape(frets: [-1, 1, 3, 3, 4, 1], baseFret: 1),
-      'A#add9': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
-      'A#5': _GuitarChordShape(frets: [-1, 1, 3, 3, -1, -1], baseFret: 1),
+    'A#': _GuitarChordShape(frets: [-1, 1, 3, 3, 3, 1], baseFret: 1),
+    'A#m': _GuitarChordShape(frets: [-1, 1, 3, 3, 2, 1], baseFret: 1),
+    'A#7': _GuitarChordShape(frets: [-1, 1, 3, 1, 3, 1], baseFret: 1),
+    'A#m7': _GuitarChordShape(frets: [-1, 1, 3, 1, 2, 1], baseFret: 1),
+    'A#maj7': _GuitarChordShape(frets: [-1, 1, 3, 2, 3, 1], baseFret: 1),
+    'A#sus2': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
+    'A#sus4': _GuitarChordShape(frets: [-1, 1, 3, 3, 4, 1], baseFret: 1),
+    'A#add9': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
+    'A#5': _GuitarChordShape(frets: [-1, 1, 3, 3, -1, -1], baseFret: 1),
 
-      'Bb': _GuitarChordShape(frets: [-1, 1, 3, 3, 3, 1], baseFret: 1),
-      'Bbm': _GuitarChordShape(frets: [-1, 1, 3, 3, 2, 1], baseFret: 1),
-      'Bb7': _GuitarChordShape(frets: [-1, 1, 3, 1, 3, 1], baseFret: 1),
-      'Bbm7': _GuitarChordShape(frets: [-1, 1, 3, 1, 2, 1], baseFret: 1),
-      'Bbmaj7': _GuitarChordShape(frets: [-1, 1, 3, 2, 3, 1], baseFret: 1),
-      'Bbsus2': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
-      'Bbsus4': _GuitarChordShape(frets: [-1, 1, 3, 3, 4, 1], baseFret: 1),
-      'Bbadd9': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
-      'Bb5': _GuitarChordShape(frets: [-1, 1, 3, 3, -1, -1], baseFret: 1),
+    'Bb': _GuitarChordShape(frets: [-1, 1, 3, 3, 3, 1], baseFret: 1),
+    'Bbm': _GuitarChordShape(frets: [-1, 1, 3, 3, 2, 1], baseFret: 1),
+    'Bb7': _GuitarChordShape(frets: [-1, 1, 3, 1, 3, 1], baseFret: 1),
+    'Bbm7': _GuitarChordShape(frets: [-1, 1, 3, 1, 2, 1], baseFret: 1),
+    'Bbmaj7': _GuitarChordShape(frets: [-1, 1, 3, 2, 3, 1], baseFret: 1),
+    'Bbsus2': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
+    'Bbsus4': _GuitarChordShape(frets: [-1, 1, 3, 3, 4, 1], baseFret: 1),
+    'Bbadd9': _GuitarChordShape(frets: [-1, 1, 3, 3, 1, 1], baseFret: 1),
+    'Bb5': _GuitarChordShape(frets: [-1, 1, 3, 3, -1, -1], baseFret: 1),
 
-      // B family
-      'B': _GuitarChordShape(frets: [-1, 2, 4, 4, 4, 2], baseFret: 2),
-      'Bm': _GuitarChordShape(frets: [-1, 2, 4, 4, 3, 2], baseFret: 2),
-      'B7': _GuitarChordShape(frets: [-1, 2, 1, 2, 0, 2]),
-      'Bm7': _GuitarChordShape(frets: [-1, 2, 4, 2, 3, 2], baseFret: 2),
-      'Bmaj7': _GuitarChordShape(frets: [-1, 2, 4, 3, 4, 2], baseFret: 2),
-      'Bsus2': _GuitarChordShape(frets: [-1, 2, 4, 4, 2, 2], baseFret: 2),
-      'Bsus4': _GuitarChordShape(frets: [-1, 2, 4, 4, 5, 2], baseFret: 2),
-      'Badd9': _GuitarChordShape(frets: [-1, 2, 4, 4, 2, 2], baseFret: 2),
-      'B5': _GuitarChordShape(frets: [-1, 2, 4, 4, -1, -1], baseFret: 2),
-    };
+    // B family
+    'B': _GuitarChordShape(frets: [-1, 2, 4, 4, 4, 2], baseFret: 2),
+    'Bm': _GuitarChordShape(frets: [-1, 2, 4, 4, 3, 2], baseFret: 2),
+    'B7': _GuitarChordShape(frets: [-1, 2, 1, 2, 0, 2]),
+    'Bm7': _GuitarChordShape(frets: [-1, 2, 4, 2, 3, 2], baseFret: 2),
+    'Bmaj7': _GuitarChordShape(frets: [-1, 2, 4, 3, 4, 2], baseFret: 2),
+    'Bsus2': _GuitarChordShape(frets: [-1, 2, 4, 4, 2, 2], baseFret: 2),
+    'Bsus4': _GuitarChordShape(frets: [-1, 2, 4, 4, 5, 2], baseFret: 2),
+    'Badd9': _GuitarChordShape(frets: [-1, 2, 4, 4, 2, 2], baseFret: 2),
+    'B5': _GuitarChordShape(frets: [-1, 2, 4, 4, -1, -1], baseFret: 2),
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -5298,9 +6348,8 @@ class _GuitarChordDiagram extends StatelessWidget {
         .replaceAll('♭', 'b');
 
     final parts = clean.split('/');
-    final mainChord = parts.isEmpty || parts.first.trim().isEmpty
-        ? 'C'
-        : parts.first.trim();
+    final mainChord =
+        parts.isEmpty || parts.first.trim().isEmpty ? 'C' : parts.first.trim();
 
     final bassNote = parts.length > 1 && parts.last.trim().isNotEmpty
         ? _normalizeRoot(parts.last.trim())
@@ -5372,11 +6421,8 @@ class _GuitarChordDiagram extends StatelessWidget {
   }
 
   static String _normalizeSuffix(String suffix) {
-    final clean = suffix
-        .trim()
-        .replaceAll(' ', '')
-        .replaceAll('Δ', 'maj')
-        .toLowerCase();
+    final clean =
+        suffix.trim().replaceAll(' ', '').replaceAll('Δ', 'maj').toLowerCase();
 
     if (clean.isEmpty) return '';
 
@@ -5670,11 +6716,8 @@ String _transposeNote(String note, int semitones) {
 }
 
 int? _noteIndex(String note) {
-  final clean = note
-      .trim()
-      .replaceAll('♯', '#')
-      .replaceAll('♭', 'b')
-      .toLowerCase();
+  final clean =
+      note.trim().replaceAll('♯', '#').replaceAll('♭', 'b').toLowerCase();
 
   switch (clean) {
     case 'c':
