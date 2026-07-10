@@ -841,163 +841,179 @@ class _AccompanimentPanelState extends State<_AccompanimentPanel> {
         : accompaniment.progression[
             accompaniment.currentBar % accompaniment.progression.length];
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-      child: Column(
-        children: [
-          Row(
-            children: [
-              Icon(
-                Icons.piano,
-                color: Theme.of(context).colorScheme.primary,
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: EdgeInsets.fromLTRB(12, 10, 12, keyboardOpen ? 24 : 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.piano,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Practice Accompaniment',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w900,
+                        ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _progression,
+              enabled: !accompaniment.running,
+              decoration: const InputDecoration(
+                isDense: true,
+                labelText: 'Chord progression',
+                hintText: 'G D Em C',
+                helperText: 'Separate chords with spaces, commas, or bars.',
+                border: OutlineInputBorder(),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Practice Accompaniment',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w900,
+              onChanged: accompaniment.setProgressionFromText,
+            ),
+            const SizedBox(height: 8),
+            SegmentedButton<AccompanimentInstrument>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(
+                  value: AccompanimentInstrument.keyboard,
+                  icon: Icon(Icons.piano, size: 18),
+                  label: Text('Keys'),
+                ),
+                ButtonSegment(
+                  value: AccompanimentInstrument.guitar,
+                  icon: Icon(Icons.music_note, size: 18),
+                  label: Text('Guitar'),
+                ),
+              ],
+              selected: {accompaniment.instrument},
+              onSelectionChanged: accompaniment.running
+                  ? null
+                  : (value) => accompaniment.setInstrument(value.first),
+            ),
+            SwitchListTile(
+              dense: true,
+              visualDensity: VisualDensity.compact,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Drum beat'),
+              value: accompaniment.drumsEnabled,
+              onChanged: accompaniment.setDrumsEnabled,
+            ),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Row(
+                  children: [
+                    const Text(
+                      'Tempo',
+                      style: TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filledTonal(
+                      onPressed: accompaniment.bpm <= 40
+                          ? null
+                          : () => accompaniment.setBpm(accompaniment.bpm - 10),
+                      icon: const Icon(Icons.keyboard_double_arrow_left),
+                    ),
+                    IconButton.filledTonal(
+                      onPressed: accompaniment.bpm <= 40
+                          ? null
+                          : () => accompaniment.setBpm(accompaniment.bpm - 1),
+                      icon: const Icon(Icons.remove),
+                    ),
+                    Expanded(
+                      child: Text(
+                        '${accompaniment.bpm} BPM',
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                              fontWeight: FontWeight.w900,
+                            ),
                       ),
+                    ),
+                    IconButton.filledTonal(
+                      onPressed: accompaniment.bpm >= 180
+                          ? null
+                          : () => accompaniment.setBpm(accompaniment.bpm + 1),
+                      icon: const Icon(Icons.add),
+                    ),
+                    IconButton.filledTonal(
+                      onPressed: accompaniment.bpm >= 180
+                          ? null
+                          : () => accompaniment.setBpm(accompaniment.bpm + 10),
+                      icon: const Icon(Icons.keyboard_double_arrow_right),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _progression,
-            enabled: !accompaniment.running,
-            decoration: const InputDecoration(
-              isDense: true,
-              labelText: 'Chord progression',
-              hintText: 'G D Em C',
-              helperText: 'Separate chords with spaces, commas, or bars.',
-              border: OutlineInputBorder(),
             ),
-            onChanged: accompaniment.setProgressionFromText,
-          ),
-          const SizedBox(height: 8),
-          SegmentedButton<AccompanimentInstrument>(
-            showSelectedIcon: false,
-            segments: const [
-              ButtonSegment(
-                value: AccompanimentInstrument.keyboard,
-                icon: Icon(Icons.piano, size: 18),
-                label: Text('Keys'),
-              ),
-              ButtonSegment(
-                value: AccompanimentInstrument.guitar,
-                icon: Icon(Icons.music_note, size: 18),
-                label: Text('Guitar'),
-              ),
-            ],
-            selected: {accompaniment.instrument},
-            onSelectionChanged: accompaniment.running
-                ? null
-                : (value) => accompaniment.setInstrument(value.first),
-          ),
-          SwitchListTile(
-            dense: true,
-            visualDensity: VisualDensity.compact,
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Drum beat'),
-            value: accompaniment.drumsEnabled,
-            onChanged: accompaniment.setDrumsEnabled,
-          ),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(10),
-              child: Row(
-                children: [
-                  const Text(
-                    'Tempo',
-                    style: TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.filledTonal(
-                    onPressed: accompaniment.bpm <= 40
-                        ? null
-                        : () => accompaniment.setBpm(accompaniment.bpm - 10),
-                    icon: const Icon(Icons.keyboard_double_arrow_left),
-                  ),
-                  IconButton.filledTonal(
-                    onPressed: accompaniment.bpm <= 40
-                        ? null
-                        : () => accompaniment.setBpm(accompaniment.bpm - 1),
-                    icon: const Icon(Icons.remove),
-                  ),
-                  Expanded(
-                    child: Text(
-                      '${accompaniment.bpm} BPM',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.w900,
+            const SizedBox(height: 8),
+            SizedBox(
+              height: keyboardOpen ? 92 : 132,
+              child: Card(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text('CURRENT CHORD'),
+                        const SizedBox(height: 6),
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              currentChord,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .displayMedium
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.w900,
+                                  ),
+                            ),
                           ),
+                        ),
+                        Text(
+                          'Bar ${accompaniment.currentBar + 1} • Beat ${accompaniment.currentBeat + 1}',
+                        ),
+                      ],
                     ),
                   ),
-                  IconButton.filledTonal(
-                    onPressed: accompaniment.bpm >= 180
-                        ? null
-                        : () => accompaniment.setBpm(accompaniment.bpm + 1),
-                    icon: const Icon(Icons.add),
-                  ),
-                  IconButton.filledTonal(
-                    onPressed: accompaniment.bpm >= 180
-                        ? null
-                        : () => accompaniment.setBpm(accompaniment.bpm + 10),
-                    icon: const Icon(Icons.keyboard_double_arrow_right),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: Card(
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text('CURRENT CHORD'),
-                      const SizedBox(height: 8),
-                      Text(
-                        currentChord,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style:
-                            Theme.of(context).textTheme.displayMedium?.copyWith(
-                                  fontWeight: FontWeight.w900,
-                                ),
-                      ),
-                      Text(
-                        'Bar ${accompaniment.currentBar + 1} • Beat ${accompaniment.currentBeat + 1}',
-                      ),
-                    ],
-                  ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(height: 10),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: accompaniment.running
-                  ? accompaniment.stop
-                  : () {
-                      accompaniment.setProgressionFromText(_progression.text);
-                      accompaniment.start();
-                    },
-              icon: Icon(accompaniment.running ? Icons.stop : Icons.play_arrow),
-              label: Text(
-                accompaniment.running ? 'Stop accompaniment' : 'Start',
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: accompaniment.running
+                    ? accompaniment.stop
+                    : () {
+                        accompaniment.setProgressionFromText(_progression.text);
+                        accompaniment.start();
+                      },
+                icon:
+                    Icon(accompaniment.running ? Icons.stop : Icons.play_arrow),
+                label: Text(
+                  accompaniment.running ? 'Stop accompaniment' : 'Start',
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

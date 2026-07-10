@@ -5,9 +5,11 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:provider/provider.dart';
 
 import '../core/audio_chord_analysis_service.dart';
 import '../core/analyzer_auto_mode_service.dart';
+import '../core/app_store.dart';
 import '../core/chord_analysis_alignment_service.dart';
 import '../core/chord_learning_memory_service.dart';
 import '../core/chord_timeline_store.dart';
@@ -55,7 +57,7 @@ class ChordTimelinePlayerScreen extends StatefulWidget {
 class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   static const String _audioAnalyzerBaseUrl = String.fromEnvironment(
     'AUDIO_ANALYZER_URL',
-    defaultValue: 'http://127.0.0.1:8000',
+    defaultValue: 'https://audio-chord-analyzer-api.onrender.com',
   );
 
   final AudioPlayer _player = AudioPlayer();
@@ -69,6 +71,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   StreamSubscription<Duration?>? _durationSub;
   StreamSubscription<PlayerState>? _stateSub;
 
+  late WorshipSong _song;
   List<ChordTimelineMarker> _markers = <ChordTimelineMarker>[];
 
   Duration _position = Duration.zero;
@@ -121,7 +124,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       return _meterOverride!;
     }
 
-    final first = widget.song.timeSignature.split('/').first.trim();
+    final first = _song.timeSignature.split('/').first.trim();
     final parsed = int.tryParse(first);
 
     if (parsed == null || parsed <= 0 || parsed > 12) {
@@ -144,7 +147,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       return computedBpm.clamp(30.0, 260.0).toDouble();
     }
 
-    final base = widget.song.bpm <= 0 ? 72.0 : widget.song.bpm.toDouble();
+    final base = _song.bpm <= 0 ? 72.0 : _song.bpm.toDouble();
 
     switch (_tempoAnalysisMode) {
       case _TempoAnalysisMode.half:
@@ -168,7 +171,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       return detected;
     }
 
-    return widget.song.originalKey;
+    return _song.originalKey;
   }
 
   int get _currentBar {
@@ -203,6 +206,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   @override
   void initState() {
     super.initState();
+
+    _song = widget.song;
 
     _positionSub = _player.positionStream.listen((position) {
       if (_abLoopEnabled &&
@@ -250,6 +255,256 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     super.dispose();
   }
 
+  List<String> get _timelineStoreKeys {
+    final keys = <String>[];
+
+    void addKey(String value) {
+      final clean = value.trim();
+      if (clean.isEmpty) return;
+      if (!keys.contains(clean)) keys.add(clean);
+    }
+
+    // UID is the canonical key. Title/key-based keys are fallback only.
+    // This prevents old title/key saves from restoring the first analysis.
+    addKey(_song.uid);
+
+    final cleanTitle = SongContentNormalizer.cleanTitle(_song.title)
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_|_$'), '');
+
+    final cleanArtist = _song.artist
+        .toLowerCase()
+        .trim()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_|_$'), '');
+
+    final cleanKey = _song.originalKey
+        .toLowerCase()
+        .trim()
+        .replaceAll(RegExp(r'[^a-z0-9#b]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_|_$'), '');
+
+    if (cleanTitle.isNotEmpty) {
+      addKey('timeline_${cleanTitle}_${cleanArtist}_$cleanKey');
+      addKey('timeline_${cleanTitle}_${cleanArtist}');
+      addKey('timeline_$cleanTitle');
+    }
+
+    return keys;
+  }
+
+  Future<List<ChordTimelineMarker>> _loadSavedMarkers() async {
+    List<ChordTimelineMarker> bestMarkers = const <ChordTimelineMarker>[];
+    Map<String, dynamic>? bestMetadata;
+    var bestSavedAtMs = -1;
+    var fallbackRank = 0;
+
+    for (final key in _timelineStoreKeys) {
+      final markers = await _store.loadMarkers(key);
+
+      if (markers.isEmpty) {
+        fallbackRank++;
+        continue;
+      }
+
+      final metadata = await _store.loadMetadata(key);
+      final savedAtMs = _metadataSavedAtMs(metadata);
+      final rankScore = savedAtMs > 0 ? savedAtMs : -fallbackRank;
+
+      if (bestMarkers.isEmpty || rankScore > bestSavedAtMs) {
+        bestMarkers = markers;
+        bestMetadata = metadata;
+        bestSavedAtMs = rankScore;
+      }
+
+      fallbackRank++;
+    }
+
+    if (bestMarkers.isNotEmpty) {
+      _applySavedTimelineMetadata(bestMetadata);
+      return bestMarkers;
+    }
+
+    return const <ChordTimelineMarker>[];
+  }
+
+  int _metadataSavedAtMs(Map<String, dynamic>? metadata) {
+    if (metadata == null) return 0;
+    final savedAt = '${metadata['savedAt'] ?? ''}'.trim();
+    if (savedAt.isEmpty) return 0;
+    return DateTime.tryParse(savedAt)?.millisecondsSinceEpoch ?? 0;
+  }
+
+  Future<void> _persistMarkers(
+    List<ChordTimelineMarker> markers, {
+    bool updateSongMetadata = true,
+  }) async {
+    final sorted = markers
+        .where((marker) => marker.chord.trim().isNotEmpty)
+        .toList()
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    final bpm = _effectiveBpm.round().clamp(30, 260).toInt();
+    final timeSignature = '${_beatsPerBar}/4';
+    final targetBars = _targetBarCountOverride ?? _totalBars;
+    final key = _analysisKeyGuide.trim().isEmpty
+        ? _song.originalKey
+        : _analysisKeyGuide.trim();
+
+    for (final storeKey in _timelineStoreKeys) {
+      await _store.saveMarkers(
+        songUid: storeKey,
+        markers: sorted,
+        bpm: bpm,
+        timeSignature: timeSignature,
+        detectedKey: key,
+        targetBars: targetBars,
+        durationMs: _duration.inMilliseconds,
+      );
+    }
+
+    if (updateSongMetadata && sorted.isNotEmpty) {
+      await _saveDetectedMetadataToSong(
+        bpm: bpm,
+        timeSignature: timeSignature,
+        detectedKey: key,
+      );
+    }
+  }
+
+  void _applySavedTimelineMetadata(Map<String, dynamic>? metadata) {
+    if (metadata == null) return;
+
+    final savedBpm = _asIntOrNull(metadata['bpm']);
+    final savedBars = _asIntOrNull(metadata['targetBars']);
+    final savedDuration = _asIntOrNull(metadata['durationMs']);
+    final savedKey = '${metadata['detectedKey'] ?? ''}'.trim();
+    final savedTimeSignature = '${metadata['timeSignature'] ?? ''}'.trim();
+    final savedBeats = _beatsPerBarFromSignature(savedTimeSignature);
+
+    if (savedBpm != null && savedBpm >= 30 && savedBpm <= 260) {
+      _detectedBpm = savedBpm.toDouble();
+    }
+
+    if (savedBars != null && savedBars > 0) {
+      _targetBarCountOverride = savedBars.clamp(1, 999).toInt();
+      _detectedBarCount = _targetBarCountOverride;
+    }
+
+    if (savedBeats != null) {
+      _meterOverride = savedBeats;
+    }
+
+    if (savedDuration != null && savedDuration > 0) {
+      _duration = Duration(milliseconds: savedDuration);
+    }
+
+    if (savedKey.isNotEmpty) {
+      _detectedKey = savedKey;
+      _detectedKeyConfidence ??= 0.90;
+    }
+  }
+
+  int? _asIntOrNull(Object? value) {
+    if (value == null) return null;
+    if (value is int) return value;
+    if (value is num) return value.round();
+    return int.tryParse(value.toString().trim());
+  }
+
+  int? _beatsPerBarFromSignature(String value) {
+    final first = value.split('/').first.trim();
+    final parsed = int.tryParse(first);
+    if (parsed == null || parsed <= 0 || parsed > 12) return null;
+    return parsed;
+  }
+
+  Future<void> _saveDetectedMetadataToSong({
+    required int bpm,
+    required String timeSignature,
+    required String detectedKey,
+  }) async {
+    if (!mounted) return;
+
+    final cleanKey = detectedKey.trim().isEmpty
+        ? _song.originalKey
+        : detectedKey.trim();
+
+    final updatedContent = _upsertTimelineMetadataInContent(
+      content: _song.content,
+      key: cleanKey,
+      bpm: bpm,
+      timeSignature: timeSignature,
+    );
+
+    final updatedSong = _song.copyWith(
+      originalKey: cleanKey,
+      bpm: bpm,
+      timeSignature: timeSignature,
+      content: SongContentNormalizer.normalize(updatedContent),
+      updatedAt: DateTime.now(),
+    );
+
+    _song = updatedSong;
+
+    try {
+      await context.read<AppStore>().saveSong(updatedSong);
+    } catch (_) {
+      // Timeline metadata is still saved in ChordTimelineStore above.
+    }
+  }
+
+  String _upsertTimelineMetadataInContent({
+    required String content,
+    required String key,
+    required int bpm,
+    required String timeSignature,
+  }) {
+    final lines = content.replaceAll('\r\n', '\n').split('\n');
+
+    final body = lines.where((line) {
+      final clean = line.trim().toLowerCase();
+      if (clean.isEmpty) return true;
+
+      final normalized = clean
+          .replaceAll('[', '')
+          .replaceAll(']', '')
+          .replaceAll(RegExp(r'\s+'), ' ');
+
+      if (normalized.startsWith('key:')) return false;
+      if (normalized.startsWith('bpm:')) return false;
+      if (normalized.startsWith('tempo:')) return false;
+      if (normalized.startsWith('time signature:')) return false;
+      if (normalized.startsWith('meter:')) return false;
+      if (normalized.startsWith('detected key:')) return false;
+      if (normalized.startsWith('detected bpm:')) return false;
+
+      return true;
+    }).toList();
+
+    while (body.isNotEmpty && body.first.trim().isEmpty) {
+      body.removeAt(0);
+    }
+
+    return <String>[
+      '[Key: $key]',
+      '[BPM: $bpm]',
+      '[Time Signature: $timeSignature]',
+      '',
+      ...body,
+    ].join('\n').trimRight();
+  }
+
+  Future<void> _clearPersistedMarkers() async {
+    for (final key in _timelineStoreKeys) {
+      await _store.clearMarkers(key);
+    }
+  }
+
   Future<void> _initialize() async {
     setState(() {
       _loading = true;
@@ -260,10 +515,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     try {
       final savedMarkers = _applyWorshipCleanMode(
-        await _store.loadMarkers(widget.song.uid),
+        await _loadSavedMarkers(),
       )..sort((a, b) => a.timeMs.compareTo(b.timeMs));
 
-      final audioPath = widget.song.audioPath;
+      final audioPath = _song.audioPath;
 
       if (audioPath == null || audioPath.trim().isEmpty) {
         throw StateError(
@@ -287,20 +542,17 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       setState(() {
         _duration = loadedDuration ?? Duration.zero;
         _markers = savedMarkers;
+        _loading = false;
       });
 
       await _refreshLearningStats();
 
+      // Do not auto-run full analysis on screen open.
+      // Cloud analysis on Render can be slow for full songs, and auto-running it
+      // makes the screen look frozen. The user can tap Auto Best or Server.
       if (savedMarkers.isEmpty) {
-        await _runSmartAutoAnalyzerAndSave(showSnackbar: false);
-        return;
+        _inspectAutoAnalyzerSilently();
       }
-
-      if (!mounted) return;
-
-      setState(() {
-        _loading = false;
-      });
     } catch (error) {
       if (!mounted) return;
 
@@ -311,19 +563,32 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     }
   }
 
+  Future<void> _inspectAutoAnalyzerSilently() async {
+    try {
+      await _inspectAutoAnalyzer();
+    } catch (_) {
+      if (!mounted) return;
+
+      setState(() {
+        _lastServerAvailable = false;
+        _autoAnalyzerStatus = 'Cloud analyzer not checked/offline';
+      });
+    }
+  }
+
   List<ChordTimelineMarker> _applyWorshipCleanMode(
     List<ChordTimelineMarker> markers,
   ) {
     return WorshipCleanChordService.applyMode(
       markers: markers,
-      key: widget.song.originalKey,
+      key: _song.originalKey,
       enabled: _worshipCleanMode,
     );
   }
 
   Future<void> _refreshLearningStats() async {
     final count = await _learningMemory.sampleCount(
-      audioPath: widget.song.audioPath,
+      audioPath: _song.audioPath,
     );
 
     if (!mounted) return;
@@ -356,43 +621,60 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }) async {
     setState(() {
       _loading = true;
-      _loadingText = 'Checking best available analyzer...';
+      _loadingText = 'Checking cloud analyzer...';
       _analysisError = null;
-      _lastAnalyzerMode = _AnalyzerRunMode.auto;
+      _lastAnalyzerMode = _AnalyzerRunMode.server;
     });
 
     await _refreshLearningStats();
-    final report = await _inspectAutoAnalyzer();
+
+    AnalyzerAutoModeReport? report;
+
+    try {
+      report = await _inspectAutoAnalyzer();
+    } catch (_) {
+      report = null;
+    }
 
     if (!mounted) return;
 
+    final serverReady = report?.serverAvailable ?? false;
+    final offlineReady = report?.offlineAvailable ?? false;
+
     setState(() {
-      _loadingText = report.loadingText;
+      _lastServerAvailable = serverReady;
+      _lastOfflineAvailable = offlineReady;
+      _autoAnalyzerStatus = serverReady
+          ? 'Cloud analyzer ready'
+          : offlineReady
+              ? 'Cloud unavailable • offline ready'
+              : 'Analyzer unavailable';
     });
 
-    if (report.choice == AnalyzerAutoModeChoice.best) {
-      await _analyzeBestAccuracyAndSave(showSnackbar: showSnackbar);
-      return;
-    }
-
-    if (report.choice == AnalyzerAutoModeChoice.server) {
+    // Auto Best is cloud-first now.
+    // Your phone offline analyzer can fail with MediaCodec CodecException, so
+    // automatic Server + Offline Best Accuracy is avoided here.
+    if (serverReady) {
       await _analyzeMp3AndSave(showSnackbar: showSnackbar);
       return;
     }
 
-    if (report.choice == AnalyzerAutoModeChoice.offline) {
-      await _analyzeOfflineAndSave(showSnackbar: showSnackbar);
-      return;
-    }
+    if (!mounted) return;
 
     setState(() {
-      _analysisError = report.message;
+      _analysisError =
+          'Cloud analyzer is not ready.\n\n'
+          'Server URL: $_audioAnalyzerBaseUrl\n\n'
+          'Open the Render URL or /health once, then tap Server again. '
+          'Use Offline only manually if your phone supports the audio codec.';
       _loading = false;
     });
 
     if (showSnackbar && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(report.message)),
+        const SnackBar(
+          content: Text('Cloud analyzer is not ready. Try Server again.'),
+        ),
       );
     }
   }
@@ -448,8 +730,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       verifiedMarkers.add(verifiedMarker);
 
       await _learningMemory.learnVerified(
-        songUid: widget.song.uid,
-        songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+        songUid: _song.uid,
+        songTitle: SongContentNormalizer.cleanTitle(_song.title),
         songKey: _analysisKeyGuide,
         chord: verifiedMarker.chord,
         source: _sourceFromAnalyzerNote(marker.note),
@@ -458,14 +740,11 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         beatsPerBar: _beatsPerBar,
         originalConfidence: math.max(confidence, 90),
         analyzerNote: marker.note,
-        audioPath: widget.song.audioPath,
+        audioPath: _song.audioPath,
       );
     }
 
-    await _store.saveMarkers(
-      songUid: widget.song.uid,
-      markers: verifiedMarkers,
-    );
+    await _persistMarkers(verifiedMarkers);
     await _refreshLearningStats();
 
     if (!mounted) return;
@@ -492,14 +771,14 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }) async {
     final learned = await _learningMemory.applyToMarkers(
       markers: markers,
-      songUid: widget.song.uid,
-      songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+      songUid: _song.uid,
+      songTitle: SongContentNormalizer.cleanTitle(_song.title),
       songKey: _analysisKeyGuide,
       bpm: _effectiveBpm.round(),
       beatsPerBar: _beatsPerBar,
       sourceName: sourceName,
       worshipCleanMode: _worshipCleanMode,
-      audioPath: widget.song.audioPath,
+      audioPath: _song.audioPath,
     );
 
     final learnedCount = learned.where((marker) {
@@ -542,8 +821,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     if (chordChanged) {
       await _learningMemory.learnCorrection(
-        songUid: widget.song.uid,
-        songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+        songUid: _song.uid,
+        songTitle: SongContentNormalizer.cleanTitle(_song.title),
         songKey: _analysisKeyGuide,
         detectedChord: before.chord,
         correctedChord: after.chord,
@@ -554,12 +833,12 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         originalConfidence: confidence,
         verified: true,
         analyzerNote: before.note,
-        audioPath: widget.song.audioPath,
+        audioPath: _song.audioPath,
       );
     } else {
       await _learningMemory.learnVerified(
-        songUid: widget.song.uid,
-        songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+        songUid: _song.uid,
+        songTitle: SongContentNormalizer.cleanTitle(_song.title),
         songKey: _analysisKeyGuide,
         chord: after.chord,
         source: source,
@@ -568,7 +847,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         beatsPerBar: _beatsPerBar,
         originalConfidence: confidence,
         analyzerNote: before.note,
-        audioPath: widget.song.audioPath,
+        audioPath: _song.audioPath,
       );
     }
 
@@ -588,8 +867,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     if (!_noteHasVerified(marker.note)) return marker;
 
     await _learningMemory.learnVerified(
-      songUid: widget.song.uid,
-      songTitle: SongContentNormalizer.cleanTitle(widget.song.title),
+      songUid: _song.uid,
+      songTitle: SongContentNormalizer.cleanTitle(_song.title),
       songKey: _analysisKeyGuide,
       chord: marker.chord,
       source: 'Manual',
@@ -598,7 +877,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       beatsPerBar: _beatsPerBar,
       originalConfidence: 99,
       analyzerNote: marker.note,
-      audioPath: widget.song.audioPath,
+      audioPath: _song.audioPath,
     );
 
     await _refreshLearningStats();
@@ -658,7 +937,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     if (confirmed != true) return;
 
-    await _learningMemory.clear(audioPath: widget.song.audioPath);
+    await _learningMemory.clear(audioPath: _song.audioPath);
     await _refreshLearningStats();
 
     if (!mounted) return;
@@ -701,7 +980,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   Future<void> _setWorshipCleanMode(bool value) async {
     final updatedMarkers = WorshipCleanChordService.applyMode(
       markers: _markers,
-      key: widget.song.originalKey,
+      key: _song.originalKey,
       enabled: value,
     );
 
@@ -927,6 +1206,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     double? gridConfidence,
     double? keyConfidence,
     String? engine,
+    int? detectedBeatsPerBar,
   }) {
     if (!_autoDetectBpmBeforeAnalyze) return false;
 
@@ -935,12 +1215,24 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       _duration.inMilliseconds,
     );
 
+    final analyzerBeatsPerBar = detectedBeatsPerBar == null
+        ? null
+        : detectedBeatsPerBar.clamp(1, 12).toInt();
+    final inferredBeatsPerBar = analyzerBeatsPerBar ??
+        _inferBeatsPerBarFromMarkers(
+          markers: markers,
+          durationMs: effectiveDurationMs,
+          fallback: _beatsPerBar,
+        );
+
+    _meterOverride = inferredBeatsPerBar;
+
     final metadataEstimate = _estimateFromAnalyzerMetadata(
       detectedBpm: detectedBpm,
       timelineBpm: timelineBpm,
       estimatedBars: estimatedBars,
       durationMs: effectiveDurationMs,
-      beatsPerBar: _beatsPerBar,
+      beatsPerBar: inferredBeatsPerBar,
       confidence: gridConfidence,
     );
 
@@ -1175,6 +1467,59 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     return value.clamp(0.0, 1.0).toDouble();
   }
 
+
+  int _inferBeatsPerBarFromMarkers({
+    required List<ChordTimelineMarker> markers,
+    required int durationMs,
+    required int fallback,
+  }) {
+    final safeFallback = fallback == 3 || fallback == 4 || fallback == 6
+        ? fallback
+        : 4;
+
+    if (markers.length < 6 || durationMs <= 0) {
+      return safeFallback;
+    }
+
+    final times = markers
+        .map((marker) => marker.timeMs)
+        .where((timeMs) => timeMs > 0 && timeMs < durationMs)
+        .toList()
+      ..sort();
+
+    if (times.length < 6) return safeFallback;
+
+    final intervals = <int>[];
+    for (var index = 1; index < times.length; index++) {
+      final delta = times[index] - times[index - 1];
+      if (delta >= 900 && delta <= 18000) {
+        intervals.add(delta);
+      }
+    }
+
+    if (intervals.isEmpty) return safeFallback;
+
+    double scoreFor(int beats) {
+      final bpm = _validBpm(_detectedBpm) ?? _validBpm(_effectiveBpm) ?? 72.0;
+      final beatMs = 60000.0 / bpm;
+      final barMs = beatMs * beats;
+      var score = 0.0;
+
+      for (final delta in intervals) {
+        final bars = delta / barMs;
+        score += (bars - bars.round()).abs();
+      }
+
+      if (beats == safeFallback) score -= 0.04;
+      if (beats == 4) score -= 0.03;
+      return score / intervals.length;
+    }
+
+    final candidates = <int>[3, 4, 6];
+    candidates.sort((a, b) => scoreFor(a).compareTo(scoreFor(b)));
+    return candidates.first;
+  }
+
   void _applyBpmGridEstimate({
     required _BpmGridEstimate estimate,
     required String sourceName,
@@ -1223,7 +1568,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       ..sort();
 
     if (usableTimes.length < 4) {
-      final savedBpm = widget.song.bpm <= 0 ? 72.0 : widget.song.bpm.toDouble();
+      final savedBpm = _song.bpm <= 0 ? 72.0 : _song.bpm.toDouble();
       final bars = math
           .max(
             1,
@@ -1290,7 +1635,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
       final worshipRangePenalty = bpm < 68 || bpm > 156 ? 0.16 : 0.0;
 
-      final savedBpm = widget.song.bpm <= 0 ? bpm : widget.song.bpm.toDouble();
+      final savedBpm = _song.bpm <= 0 ? bpm : _song.bpm.toDouble();
       final savedDouble = savedBpm * 2;
       final savedHalf = savedBpm / 2;
       final familyBonus = [savedBpm, savedDouble, savedHalf].any(
@@ -1341,7 +1686,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }) async {
     setState(() {
       _loading = true;
-      _loadingText = 'Detecting sections from server...';
+      _loadingText = 'Uploading audio to cloud analyzer...';
       _analysisError = null;
       _lastAnalyzerMode = _AnalyzerRunMode.server;
     });
@@ -1351,7 +1696,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         baseUrl: _audioAnalyzerBaseUrl,
       );
 
-      final result = await service.analyzeSong(widget.song);
+      final result = await service.analyzeSong(_song);
 
       _autoApplyBpmGridFromAnalyzerResult(
         markers: result.markers,
@@ -1364,6 +1709,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         gridConfidence: _percentToRatio(result.beatConfidence),
         keyConfidence: _percentToRatio(result.keyConfidence),
         engine: result.engine ?? result.mode,
+        detectedBeatsPerBar: result.beatsPerBar,
       );
 
       final alignedMarkers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
@@ -1400,10 +1746,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         return;
       }
 
-      await _store.saveMarkers(
-        songUid: widget.song.uid,
-        markers: markers,
-      );
+      await _persistMarkers(markers);
 
       if (!mounted) return;
 
@@ -1433,9 +1776,32 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     } catch (error) {
       if (!mounted) return;
 
+      final audioPath = _song.audioPath;
+      var audioSizeText = 'unknown size';
+
+      if (audioPath != null && audioPath.trim().isNotEmpty) {
+        try {
+          final bytes = await File(audioPath).length();
+          audioSizeText = '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+        } catch (_) {
+          audioSizeText = 'unknown size';
+        }
+      }
+
+      if (!mounted) return;
+
       setState(() {
         _analysisError =
-            'Server analyzer failed. Current URL: $_audioAnalyzerBaseUrl\n\n$error';
+            'Cloud analyzer did not finish.\n\n'
+            'Server health can be ready, but the full /analyze upload/process '
+            'can still timeout when the MP3 is large or the connection is slow.\n\n'
+            'Current server:\n$_audioAnalyzerBaseUrl\n\n'
+            'Audio file: $audioSizeText\n\n'
+            'Best options:\n'
+            '1. Use Wi-Fi and tap Server again.\n'
+            '2. Use the local PC analyzer URL for faster testing.\n'
+            '3. Optimize the Python Render analyzer for shorter processing.\n\n'
+            'Error:\n$error';
         _loading = false;
       });
 
@@ -1443,45 +1809,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              'Server analyzer failed. You can use Offline Analyzer.',
+              'Cloud analyzer timed out. Use Wi-Fi/local server, then tap Server again.',
             ),
           ),
         );
-      }
-
-      if (!mounted || !Platform.isAndroid) return;
-
-      final useOffline = await showDialog<bool>(
-        context: context,
-        builder: (context) {
-          return AlertDialog(
-            title: const Text('Server analyzer failed'),
-            content: Text(
-              'The app cannot reach the Python analyzer server.\n\n'
-              'Current server:\n$_audioAnalyzerBaseUrl\n\n'
-              'Do you want to analyze this song offline on this phone instead?',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () {
-                  Navigator.pop(context, false);
-                },
-                child: const Text('Cancel'),
-              ),
-              FilledButton.icon(
-                onPressed: () {
-                  Navigator.pop(context, true);
-                },
-                icon: const Icon(Icons.phone_android),
-                label: const Text('Analyze Offline'),
-              ),
-            ],
-          );
-        },
-      );
-
-      if (useOffline == true) {
-        await _analyzeOfflineAndSave(showSnackbar: true);
       }
     }
   }
@@ -1507,7 +1838,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     try {
       final service = OfflineChordAnalyzerService();
-      final result = await service.analyzeSong(widget.song);
+      final result = await service.analyzeSong(_song);
 
       _autoApplyBpmGridFromAnalyzerResult(
         markers: result.markers,
@@ -1520,6 +1851,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         gridConfidence: _safeRatio(result.bpmConfidence),
         keyConfidence: _safeRatio(result.keyConfidence),
         engine: result.mode,
+        detectedBeatsPerBar: null,
       );
 
       final alignedMarkers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
@@ -1556,10 +1888,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         return;
       }
 
-      await _store.saveMarkers(
-        songUid: widget.song.uid,
-        markers: markers,
-      );
+      await _persistMarkers(markers);
 
       if (!mounted) return;
 
@@ -1610,7 +1939,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       baseUrl: _audioAnalyzerBaseUrl,
     );
 
-    final result = await service.analyzeSong(widget.song);
+    final result = await service.analyzeSong(_song);
     final markers = [...result.markers]
       ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
 
@@ -1634,7 +1963,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     }
 
     final service = OfflineChordAnalyzerService();
-    final result = await service.analyzeSong(widget.song);
+    final result = await service.analyzeSong(_song);
     final markers = [...result.markers]
       ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
 
@@ -1799,10 +2128,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       return;
     }
 
-    await _store.saveMarkers(
-      songUid: widget.song.uid,
-      markers: sortedMarkers,
-    );
+    await _persistMarkers(sortedMarkers);
 
     if (!mounted) return;
 
@@ -1957,7 +2283,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     return _copyMarkerWith(
       marker,
-      id: '${_shortSource(source)}_${widget.song.uid}_${marker.timeMs}',
+      id: '${_shortSource(source)}_${_song.uid}_${marker.timeMs}',
       note: remainingNote.isEmpty ? label : '$label • $remainingNote',
     );
   }
@@ -1988,7 +2314,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       final timeMs = ((serverMarker.timeMs + offlineMarker.timeMs) / 2).round();
 
       return ChordTimelineMarker(
-        id: 'consensus_${widget.song.uid}_$timeMs',
+        id: 'consensus_${_song.uid}_$timeMs',
         timeMs: timeMs,
         chord: serverMarker.chord.trim().isEmpty
             ? offlineMarker.chord
@@ -2020,7 +2346,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         : 'High Confidence • $selectedSource $selectedConfidence% selected';
 
     return ChordTimelineMarker(
-      id: 'merged_${widget.song.uid}_$timeMs',
+      id: 'merged_${_song.uid}_$timeMs',
       timeMs: timeMs,
       chord: selected.chord,
       note: '$label • $otherSource suggested ${other.chord} $otherConfidence%',
@@ -2206,10 +2532,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }
 
   Future<void> _saveMarkers() async {
-    await _store.saveMarkers(
-      songUid: widget.song.uid,
-      markers: _markers,
-    );
+    await _persistMarkers(_markers);
   }
 
   ChordTimelineMarker? _currentMarker() {
@@ -2291,23 +2614,35 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     final now = DateTime.now();
 
-    if (now.difference(_lastAutoScroll).inMilliseconds < 650) {
+    if (now.difference(_lastAutoScroll).inMilliseconds < 120) {
       return;
     }
 
     _lastAutoScroll = now;
 
-    final barIndex = (position.inMilliseconds / _barMs).floor();
-    final targetOffset = (barIndex * 92.0) - 70.0;
+    final barIndex = (position.inMilliseconds / _barMs)
+        .floor()
+        .clamp(0, math.max(0, _totalBars - 1));
 
-    final maxOffset = _timelineScrollController.position.maxScrollExtent;
-    final safeOffset = targetOffset.clamp(0.0, maxOffset);
+    final scrollPosition = _timelineScrollController.position;
+    final viewportHeight = scrollPosition.viewportDimension;
 
-    _timelineScrollController.animateTo(
-      safeOffset,
-      duration: const Duration(milliseconds: 260),
-      curve: Curves.easeOut,
+    // Existing old UI row height is around 88-96px.
+    // Keep the current bar slightly above center so the next chords are visible.
+    const estimatedBarRowHeight = 92.0;
+    final targetOffset =
+        (barIndex * estimatedBarRowHeight) - (viewportHeight * 0.35);
+
+    final safeOffset = targetOffset.clamp(
+      scrollPosition.minScrollExtent,
+      scrollPosition.maxScrollExtent,
     );
+
+    if ((safeOffset - _timelineScrollController.offset).abs() < 8) return;
+
+    // Use jumpTo instead of animateTo. Repeated animateTo calls queue/delay
+    // and make the marker fall behind from the middle to the end of the song.
+    _timelineScrollController.jumpTo(safeOffset.toDouble());
   }
 
   Future<void> _handleAbLoopButton() async {
@@ -2368,6 +2703,83 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       _loopB = null;
       _abLoopEnabled = false;
     });
+  }
+
+  Future<void> _editBeatCell({
+    required int barIndex,
+    required int beatIndex,
+  }) async {
+    final timeMs = (barIndex * _barMs + beatIndex * _beatMs).round();
+
+    final exactMarker = _exactMarkerForCell(
+      barIndex: barIndex,
+      beatIndex: beatIndex,
+    );
+
+    if (exactMarker != null) {
+      await _editMarker(exactMarker);
+      return;
+    }
+
+    final carriedMarker = _markerForCell(
+      barIndex: barIndex,
+      beatIndex: beatIndex,
+    );
+
+    final seedMarker = carriedMarker == null
+        ? null
+        : _copyMarkerWith(
+            carriedMarker,
+            id: 'manual_${_song.uid}_$timeMs',
+            timeMs: timeMs,
+            note: carriedMarker.note.trim().isEmpty ||
+                    carriedMarker.note.toLowerCase().contains('continued')
+                ? 'Manual override'
+                : carriedMarker.note,
+          );
+
+    final result = await _showMarkerSheet(
+      existing: seedMarker,
+      initialTime: Duration(milliseconds: timeMs),
+      displayTransposeSteps: _transposeSteps,
+    );
+
+    if (result == null) return;
+
+    final markerToAdd = await _learnFromNewVerifiedMarker(result);
+
+    setState(() {
+      _markers.add(markerToAdd);
+      _markers.sort((a, b) => a.timeMs.compareTo(b.timeMs));
+    });
+
+    await _saveMarkers();
+
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Beat chord saved.'),
+      ),
+    );
+  }
+
+  ChordTimelineMarker? _exactMarkerForCell({
+    required int barIndex,
+    required int beatIndex,
+  }) {
+    final startMs = (barIndex * _barMs + beatIndex * _beatMs).floor();
+    final endMs = (barIndex * _barMs + (beatIndex + 1) * _beatMs).floor();
+
+    for (final marker in _markers) {
+      if (marker.timeMs >= startMs && marker.timeMs < endMs) {
+        return marker;
+      }
+
+      if (marker.timeMs >= endMs) break;
+    }
+
+    return null;
   }
 
   Future<void> _addMarkerAtCurrentTime() async {
@@ -2467,12 +2879,12 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       _analysisError = null;
     });
 
-    await _store.clearMarkers(widget.song.uid);
+    await _clearPersistedMarkers();
   }
 
   Future<void> _copyChordsBySection() async {
     final verifiedSheetText = _formatVerifiedChordsBySectionFromContent(
-      widget.song.content,
+      _song.content,
     );
 
     if (verifiedSheetText.trim().isNotEmpty) {
@@ -2559,15 +2971,16 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                         ButtonSegment(
                           value: _AnalyzerRunMode.server,
                           icon: Icon(Icons.cloud_sync_outlined),
-                          label: Text('Server'),
+                          label: Text('Cloud'),
                         ),
                         ButtonSegment(
                           value: _AnalyzerRunMode.offline,
                           icon: Icon(Icons.phone_android),
-                          label: Text('Offline'),
+                          label: Text('Phone'),
                         ),
                       ],
                       selected: {analyzerMode},
+                      showSelectedIcon: false,
                       onSelectionChanged: (selected) {
                         setDialogState(() {
                           analyzerMode = selected.first;
@@ -2598,6 +3011,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                         ),
                       ],
                       selected: {tempoMode},
+                      showSelectedIcon: false,
                       onSelectionChanged: (selected) {
                         setDialogState(() {
                           tempoMode = selected.first;
@@ -2619,6 +3033,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                         ButtonSegment(value: 6, label: Text('6')),
                       ],
                       selected: {meter == 3 || meter == 6 ? meter : 4},
+                      showSelectedIcon: false,
                       onSelectionChanged: (selected) {
                         setDialogState(() {
                           meter = selected.first;
@@ -2661,7 +3076,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'Note: Phase 3A applies tempo and meter to the timeline display. Phase 3B will connect these settings deeper into the analyzer engine.',
+                      'Phase 4H detects BPM/key/meter from the audio and saves the result into the song metadata after analysis.',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ],
@@ -2699,6 +3114,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     if (_worshipCleanMode != clean) {
       await _setWorshipCleanMode(clean);
+    }
+
+    if (action == 'apply') {
+      await _persistMarkers(_markers);
     }
 
     if (action == 'reanalyze') {
@@ -3142,7 +3561,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final title = SongContentNormalizer.cleanTitle(widget.song.title);
+    final title = SongContentNormalizer.cleanTitle(_song.title);
     final currentMarker = _currentMarker();
     final nextMarker = _nextMarker();
     final currentChord = _displayChord(currentMarker?.chord ?? '—');
@@ -3548,9 +3967,9 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                       ),
                       Text(
                         [
-                          if (widget.song.artist.trim().isNotEmpty)
-                            widget.song.artist.trim(),
-                          'Key: ${_displayKey(widget.song.originalKey)}',
+                          if (_song.artist.trim().isNotEmpty)
+                            _song.artist.trim(),
+                          'Key: ${_displayKey(_song.originalKey)}',
                           '${_effectiveBpm.round()} BPM',
                           if (_detectedBpm != null)
                             'Detected ${_detectedBpm!.toStringAsFixed(1)}',
@@ -3558,7 +3977,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                               _detectedKey!.trim().isNotEmpty)
                             'Detected key $_detectedKey',
                           'Meter $_beatsPerBar',
-                          '${_totalBars} bars${_targetBarCountOverride == null ? '' : ' target'}',
+                          '$_totalBars bars${_targetBarCountOverride == null ? '' : ' target'}',
                           '${_markers.length} blocks',
                           _worshipCleanMode ? 'Clean ON' : 'Raw',
                         ].join(' • '),
@@ -3836,71 +4255,90 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     return Container(
       color: Theme.of(context).colorScheme.surface,
       child: _markers.isEmpty
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(18),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.auto_awesome, size: 46),
-                        const SizedBox(height: 10),
-                        Text(
-                          _analysisError == null
-                              ? 'No chord blocks yet.'
-                              : 'Analysis issue',
-                          textAlign: TextAlign.center,
-                          style:
-                              Theme.of(context).textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w900,
-                                  ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          _analysisError ??
-                              'Analyze with server, analyze offline, or add markers manually.',
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          alignment: WrapAlignment.center,
-                          children: [
-                            FilledButton.icon(
-                              onPressed: () => _runSmartAutoAnalyzerAndSave(
-                                  showSnackbar: true),
-                              icon: const Icon(Icons.auto_awesome),
-                              label: const Text('Auto Best'),
-                            ),
-                            FilledButton.tonalIcon(
-                              onPressed: () =>
-                                  _analyzeMp3AndSave(showSnackbar: true),
-                              icon: const Icon(Icons.cloud_sync_outlined),
-                              label: const Text('Server'),
-                            ),
-                            if (Platform.isAndroid)
-                              FilledButton.tonalIcon(
-                                onPressed: () =>
-                                    _analyzeOfflineAndSave(showSnackbar: true),
-                                icon: const Icon(Icons.phone_android),
-                                label: const Text('Offline'),
+          ? LayoutBuilder(
+              builder: (context, constraints) {
+                return SingleChildScrollView(
+                  padding: EdgeInsets.fromLTRB(
+                    20,
+                    20,
+                    20,
+                    extraBottomPadding + 20,
+                  ),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: math.max(0, constraints.maxHeight - 40),
+                    ),
+                    child: Center(
+                      child: Card(
+                        child: Padding(
+                          padding: const EdgeInsets.all(18),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.auto_awesome, size: 46),
+                              const SizedBox(height: 10),
+                              Text(
+                                _analysisError == null
+                                    ? 'No chord blocks yet.'
+                                    : 'Analysis issue',
+                                textAlign: TextAlign.center,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(
+                                      fontWeight: FontWeight.w900,
+                                    ),
                               ),
-                            OutlinedButton.icon(
-                              onPressed: _showReanalysisSettingsDialog,
-                              icon: const Icon(Icons.tune),
-                              label: const Text('Settings'),
-                            ),
-                          ],
+                              const SizedBox(height: 8),
+                              Text(
+                                _analysisError ??
+                                    'Tap Server to analyze with your Render cloud analyzer. Tap Offline only if this phone supports the audio codec.',
+                                textAlign: TextAlign.center,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                              const SizedBox(height: 12),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                alignment: WrapAlignment.center,
+                                children: [
+                                  FilledButton.icon(
+                                    onPressed: () =>
+                                        _runSmartAutoAnalyzerAndSave(
+                                      showSnackbar: true,
+                                    ),
+                                    icon: const Icon(Icons.auto_awesome),
+                                    label: const Text('Auto Best'),
+                                  ),
+                                  FilledButton.tonalIcon(
+                                    onPressed: () =>
+                                        _analyzeMp3AndSave(showSnackbar: true),
+                                    icon: const Icon(Icons.cloud_sync_outlined),
+                                    label: const Text('Server'),
+                                  ),
+                                  if (Platform.isAndroid)
+                                    FilledButton.tonalIcon(
+                                      onPressed: () => _analyzeOfflineAndSave(
+                                        showSnackbar: true,
+                                      ),
+                                      icon: const Icon(Icons.phone_android),
+                                      label: const Text('Offline'),
+                                    ),
+                                  OutlinedButton.icon(
+                                    onPressed: _showReanalysisSettingsDialog,
+                                    icon: const Icon(Icons.tune),
+                                    label: const Text('Settings'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
-              ),
+                );
+              },
             )
           : ListView.builder(
               controller: _timelineScrollController,
@@ -3967,11 +4405,14 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
                       _seekTo(Duration(milliseconds: timeMs));
                     },
-                    onLongPress: marker == null || !exactMarker
-                        ? null
-                        : () {
-                            _editMarker(marker);
-                          },
+                    onLongPress: () => _editBeatCell(
+                      barIndex: barIndex,
+                      beatIndex: beatIndex,
+                    ),
+                    onDoubleTap: () => _editBeatCell(
+                      barIndex: barIndex,
+                      beatIndex: beatIndex,
+                    ),
                   ),
                 ),
               );
@@ -5413,6 +5854,7 @@ class _TimelineBeatCell extends StatelessWidget {
     required this.carried,
     required this.onTap,
     required this.onLongPress,
+    required this.onDoubleTap,
   });
 
   final ChordTimelineMarker? marker;
@@ -5420,15 +5862,18 @@ class _TimelineBeatCell extends StatelessWidget {
   final bool carried;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
+  final VoidCallback? onDoubleTap;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final hasMarker = marker != null;
 
-    return InkWell(
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTap,
       onLongPress: onLongPress,
+      onDoubleTap: onDoubleTap,
       child: Container(
         height: 58,
         padding: const EdgeInsets.fromLTRB(8, 5, 8, 5),

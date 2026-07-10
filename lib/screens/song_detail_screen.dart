@@ -411,6 +411,44 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     }
   }
 
+  bool _contentHasBpmMetadata(String content) {
+    return RegExp(
+      r'(^|\n)\s*\[?\s*(bpm|tempo)\s*:\s*\d+',
+      caseSensitive: false,
+    ).hasMatch(content);
+  }
+
+  bool _contentHasTimeSignatureMetadata(String content) {
+    return RegExp(
+      r'(^|\n)\s*\[?\s*(time\s*signature|meter|time)\s*:\s*\d+\s*/\s*\d+',
+      caseSensitive: false,
+    ).hasMatch(content);
+  }
+
+  bool _hasTrustedBpm(WorshipSong song) {
+    if (song.bpm <= 0) return false;
+    if (song.bpm == 72 && !_contentHasBpmMetadata(song.content)) return false;
+    return true;
+  }
+
+  bool _hasTrustedTimeSignature(WorshipSong song) {
+    final value = song.timeSignature.trim();
+    if (value.isEmpty) return false;
+    if (value == '4/4' && !_contentHasTimeSignatureMetadata(song.content)) {
+      return false;
+    }
+    return true;
+  }
+
+  List<String> _songHeaderParts(WorshipSong song) {
+    return [
+      if (song.artist.trim().isNotEmpty) song.artist.trim(),
+      'Original ${song.originalKey}',
+      if (_hasTrustedBpm(song)) '${song.bpm} BPM',
+      if (_hasTrustedTimeSignature(song)) song.timeSignature.trim(),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = context.watch<AppStore>();
@@ -573,18 +611,6 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     final hasAudio = (song.audioPath ?? '').trim().isNotEmpty;
 
     return [
-      _toolbarIcon(
-        tooltip: 'Worship Guitar Assist',
-        icon: Icons.auto_awesome,
-        onPressed: () {
-          _openWorshipGuitarAssist(
-            context: context,
-            song: song,
-            targetKey: targetKey,
-            displayedContent: displayedContent,
-          );
-        },
-      ),
       _toolbarIcon(
         tooltip: 'MP3 / Audio',
         selected: _showAudioPanel,
@@ -784,18 +810,6 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                   ),
             ),
           ),
-          IconButton(
-            tooltip: 'Worship Guitar Assist',
-            onPressed: () {
-              _openWorshipGuitarAssist(
-                context: context,
-                song: song,
-                targetKey: targetKey,
-                displayedContent: displayedContent,
-              );
-            },
-            icon: const Icon(Icons.auto_awesome),
-          ),
         ],
       ),
     );
@@ -838,37 +852,13 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                         ),
                   ),
                   Text(
-                    [
-                      if (song.artist.trim().isNotEmpty) song.artist.trim(),
-                      'Original ${song.originalKey}',
-                      '${song.bpm} BPM',
-                      song.timeSignature,
-                    ].join(' • '),
+                    _songHeaderParts(song).join(' • '),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.labelSmall,
                   ),
                 ],
               ),
-            ),
-            FilledButton.tonalIcon(
-              onPressed: () {
-                _openWorshipGuitarAssist(
-                  context: context,
-                  song: song,
-                  targetKey: targetKey,
-                  displayedContent: ChordTransposer.transposeText(
-                    _removeYoutubeUrlLine(
-                      SongContentNormalizer.normalize(song.content),
-                    ),
-                    fromKey: song.originalKey,
-                    toKey: targetKey,
-                    preferFlats: context.read<SettingsController>().preferFlats,
-                  ),
-                );
-              },
-              icon: const Icon(Icons.auto_awesome, size: 18),
-              label: const Text('Assist'),
             ),
           ],
         ),
@@ -1030,7 +1020,7 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Font size: ${fontSize.round()}',
+                    'Text / chord color',
                     style: Theme.of(context).textTheme.titleSmall,
                   ),
                 ),

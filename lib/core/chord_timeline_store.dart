@@ -5,13 +5,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/chord_timeline_marker.dart';
 
 class ChordTimelineStore {
-  static String _keyForSong(String songUid) {
-    return 'chord_timeline_markers_$songUid';
-  }
+  static const String _prefix = 'chord_timeline_markers_v1_';
 
   Future<List<ChordTimelineMarker>> loadMarkers(String songUid) async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_keyForSong(songUid));
+    final key = _storageKey(songUid);
+
+    if (key == null) return const <ChordTimelineMarker>[];
+
+    final preferences = await SharedPreferences.getInstance();
+    final raw = preferences.getString(key);
 
     if (raw == null || raw.trim().isEmpty) {
       return const <ChordTimelineMarker>[];
@@ -19,21 +21,10 @@ class ChordTimelineStore {
 
     try {
       final decoded = jsonDecode(raw);
-
-      if (decoded is! List) {
-        return const <ChordTimelineMarker>[];
-      }
-
-      final markers = decoded
-          .whereType<Map>()
-          .map(
-            (item) => ChordTimelineMarker.fromJson(
-              Map<String, dynamic>.from(item),
-            ),
-          )
+      final markers = _markersFromDecodedJson(decoded)
           .where((marker) => marker.chord.trim().isNotEmpty)
           .toList()
-        ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+        ..sort((left, right) => left.timeMs.compareTo(right.timeMs));
 
       return markers;
     } catch (_) {
@@ -41,24 +32,137 @@ class ChordTimelineStore {
     }
   }
 
+  Future<Map<String, dynamic>?> loadMetadata(String songUid) async {
+    final key = _storageKey(songUid);
+
+    if (key == null) return null;
+
+    final preferences = await SharedPreferences.getInstance();
+    final raw = preferences.getString(key);
+
+    if (raw == null || raw.trim().isEmpty) return null;
+
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+
+      final metadata = decoded['metadata'];
+      if (metadata is Map) {
+        final output = Map<String, dynamic>.from(metadata);
+        if (decoded['savedAt'] != null) {
+          output['savedAt'] = decoded['savedAt'];
+        }
+        return output;
+      }
+
+      return <String, dynamic>{
+        if (decoded['savedAt'] != null) 'savedAt': decoded['savedAt'],
+        if (decoded['bpm'] != null) 'bpm': decoded['bpm'],
+        if (decoded['timeSignature'] != null)
+          'timeSignature': decoded['timeSignature'],
+        if (decoded['detectedKey'] != null) 'detectedKey': decoded['detectedKey'],
+        if (decoded['targetBars'] != null) 'targetBars': decoded['targetBars'],
+        if (decoded['durationMs'] != null) 'durationMs': decoded['durationMs'],
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> saveMarkers({
     required String songUid,
     required List<ChordTimelineMarker> markers,
+    int? bpm,
+    String? timeSignature,
+    String? detectedKey,
+    int? targetBars,
+    int? durationMs,
   }) async {
-    final prefs = await SharedPreferences.getInstance();
+    final key = _storageKey(songUid);
 
-    final sorted = List<ChordTimelineMarker>.from(markers)
-      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+    if (key == null) return;
 
-    final raw = jsonEncode(
-      sorted.map((marker) => marker.toJson()).toList(),
+    final sorted = markers
+        .where((marker) => marker.chord.trim().isNotEmpty)
+        .map((marker) {
+          return marker.copyWith(continued: false);
+        })
+        .toList()
+      ..sort((left, right) => left.timeMs.compareTo(right.timeMs));
+
+    final metadata = <String, Object?>{
+      if (bpm != null) 'bpm': bpm,
+      if (timeSignature != null && timeSignature.trim().isNotEmpty)
+        'timeSignature': timeSignature.trim(),
+      if (detectedKey != null && detectedKey.trim().isNotEmpty)
+        'detectedKey': detectedKey.trim(),
+      if (targetBars != null) 'targetBars': targetBars,
+      if (durationMs != null && durationMs > 0) 'durationMs': durationMs,
+    };
+
+    final payload = <String, Object?>{
+      'songUid': songUid,
+      'savedAt': DateTime.now().toIso8601String(),
+      'metadata': metadata,
+      'markers': sorted.map((marker) => marker.toJson()).toList(),
+    };
+
+    final preferences = await SharedPreferences.getInstance();
+
+    await preferences.setString(
+      key,
+      jsonEncode(payload),
     );
-
-    await prefs.setString(_keyForSong(songUid), raw);
   }
 
   Future<void> clearMarkers(String songUid) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_keyForSong(songUid));
+    final key = _storageKey(songUid);
+
+    if (key == null) return;
+
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.remove(key);
+  }
+
+  List<ChordTimelineMarker> _markersFromDecodedJson(Object? decoded) {
+    Object? rawMarkers = decoded;
+
+    if (decoded is Map) {
+      rawMarkers = decoded['markers'];
+    }
+
+    if (rawMarkers is! List) {
+      return const <ChordTimelineMarker>[];
+    }
+
+    final markers = <ChordTimelineMarker>[];
+
+    for (final item in rawMarkers) {
+      if (item is Map) {
+        markers.add(
+          ChordTimelineMarker.fromJson(
+            Map<String, dynamic>.from(item),
+          ),
+        );
+      }
+    }
+
+    return markers;
+  }
+
+  String? _storageKey(String songUid) {
+    final clean = songUid.trim();
+
+    if (clean.isEmpty) return null;
+
+    return '$_prefix${_safeKey(clean)}';
+  }
+
+  String _safeKey(String value) {
+    return value
+        .trim()
+        .replaceAll(RegExp(r'[^a-zA-Z0-9_#-]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_|_$'), '');
   }
 }

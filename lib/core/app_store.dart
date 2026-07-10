@@ -47,7 +47,8 @@ class AppStore extends ChangeNotifier {
     } else {
       _songs.add(song);
     }
-    _songs.sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+    _songs
+        .sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
     notifyListeners();
   }
 
@@ -56,7 +57,8 @@ class AppStore extends ChangeNotifier {
     _songs.removeWhere((item) => item.uid == song.uid);
     final changedLineups = <WorshipLineup>[];
     for (final lineup in _lineups) {
-      final entries = lineup.entries.where((e) => e.songUid != song.uid).toList();
+      final entries =
+          lineup.entries.where((e) => e.songUid != song.uid).toList();
       if (entries.length != lineup.entries.length) {
         final updated = lineup.copyWith(entries: entries);
         changedLineups.add(updated);
@@ -106,9 +108,10 @@ class AppStore extends ChangeNotifier {
         title: 'Sample Worship Song',
         artist: 'Worship Team',
         originalKey: 'G',
-        bpm: 72,
-        timeSignature: '4/4',
-        content: '''[Intro]\n{G}  {D/F#}  {Em7}  {C}\n\n[Verse 1]\n{G}Write the lyric here and place {C}chords inside braces\n{Em7}The app will transpose every {D}recognized chord\n\n[Pre-Chorus]\n{Am7}Add any worship song section you {C}need\n\n[Chorus]\n{G}Sing the chorus with the {D}whole church\n{Em7}Lift up the name of {C}Jesus\n\n[Bridge]\n{Am7}Repeat this section as {Em7}needed\n{C}Build dynamically into the {D}chorus\n\n[Outro]\n{G}  {D/F#}  {Em7}  {C}''',
+        bpm: 0,
+        timeSignature: '',
+        content:
+            '''[Intro]\n{G}  {D/F#}  {Em7}  {C}\n\n[Verse 1]\n{G}Write the lyric here and place {C}chords inside braces\n{Em7}The app will transpose every {D}recognized chord\n\n[Pre-Chorus]\n{Am7}Add any worship song section you {C}need\n\n[Chorus]\n{G}Sing the chorus with the {D}whole church\n{Em7}Lift up the name of {C}Jesus\n\n[Instrumental]\n{G}  {D/F#}  {Em7}  {C}\n\n[Bridge]\n{Am7}Repeat this section as {Em7}needed\n{C}Build dynamically into the {D}chorus\n\n[Outro]\n{G}  {D/F#}  {Em7}  {C}''',
         tags: const ['sample', 'worship'],
         audioPath: null,
         createdAt: now,

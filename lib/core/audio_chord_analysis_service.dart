@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -19,6 +20,8 @@ class AudioChordAnalysisResult {
     this.beatConfidence,
     this.engine,
     this.mode,
+    this.beatsPerBar,
+    this.detectedTimeSignature,
   });
 
   final int durationMs;
@@ -33,6 +36,8 @@ class AudioChordAnalysisResult {
   final int? beatConfidence;
   final String? engine;
   final String? mode;
+  final int? beatsPerBar;
+  final String? detectedTimeSignature;
 }
 
 class AudioChordAnalysisService {
@@ -61,6 +66,9 @@ class AudioChordAnalysisService {
       throw StateError('Attached audio file was not found.');
     }
 
+    final fileSizeBytes = await file.length();
+    final fileSizeMb = fileSizeBytes / (1024 * 1024);
+
     final uri = Uri.parse('${_cleanBaseUrl(baseUrl)}/analyze');
     final request = http.MultipartRequest('POST', uri);
 
@@ -79,10 +87,19 @@ class AudioChordAnalysisService {
           '${beatsPerBarOverride ?? _beatsPerBar(song.timeSignature)}',
       'worshipCleanMode': '$worshipCleanMode',
       'highConfidence': '$highConfidence',
+      'forceBpmDetection': 'true',
+      'clientFileSizeMb': fileSizeMb.toStringAsFixed(2),
     });
 
     final streamed = await request.send().timeout(
-          const Duration(minutes: 8),
+          const Duration(minutes: 20),
+          onTimeout: () {
+            throw TimeoutException(
+              'Cloud analyzer did not finish within 20 minutes. '
+              'Audio file is ${fileSizeMb.toStringAsFixed(1)} MB. '
+              'Use Wi-Fi, a smaller/compressed MP3, or the local PC analyzer.',
+            );
+          },
         );
 
     final response = await http.Response.fromStream(streamed);
@@ -140,6 +157,12 @@ class AudioChordAnalysisService {
       beatConfidence: _asIntOrNull(decoded['beatConfidence']),
       engine: decoded['engine'] == null ? null : '${decoded['engine']}',
       mode: decoded['mode'] == null ? null : '${decoded['mode']}',
+      beatsPerBar: _asIntOrNull(
+        decoded['detectedBeatsPerBar'] ?? decoded['beatsPerBar'],
+      ),
+      detectedTimeSignature: decoded['detectedTimeSignature'] == null
+          ? null
+          : '${decoded['detectedTimeSignature']}',
     );
   }
 

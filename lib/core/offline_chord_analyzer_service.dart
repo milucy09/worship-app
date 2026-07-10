@@ -21,24 +21,17 @@ class OfflineChordAnalysisResult {
   final int durationMs;
   final List<ChordTimelineMarker> markers;
   final String mode;
-
   final double detectedBpm;
   final double timelineBpm;
   final int estimatedBars;
   final String detectedKey;
   final double bpmConfidence;
   final double keyConfidence;
-
   final String blockDensity;
   final double blockMs;
 
-  bool get hasDetectedGrid {
-    return timelineBpm > 0 && estimatedBars > 0;
-  }
-
-  bool get hasDetectedKey {
-    return detectedKey.trim().isNotEmpty;
-  }
+  bool get hasDetectedGrid => timelineBpm > 0 && estimatedBars > 0;
+  bool get hasDetectedKey => detectedKey.trim().isNotEmpty;
 }
 
 class OfflineChordAnalyzerService {
@@ -79,17 +72,20 @@ class OfflineChordAnalyzerService {
     final markers = <ChordTimelineMarker>[];
 
     for (final item in markerItems) {
-      final markerMap = item is Map ? Map<dynamic, dynamic>.from(item) : {};
+      final markerMap = item is Map ? Map<dynamic, dynamic>.from(item) : <dynamic, dynamic>{};
 
       final marker = ChordTimelineMarker(
         id: _asString(
           markerMap['id'],
-          fallback:
-              'offline_${song.uid}_${_asInt(markerMap['timeMs'])}_${_asString(markerMap['chord'])}',
+          fallback: 'offline_${song.uid}_${_asInt(markerMap['timeMs'])}_${_asString(markerMap['chord'])}',
         ),
         timeMs: _asInt(markerMap['timeMs']),
         chord: _asString(markerMap['chord']),
         note: _asString(markerMap['note']),
+        confidence: markerMap.containsKey('confidence')
+            ? _asDouble(markerMap['confidence'])
+            : null,
+        source: _asString(markerMap['source'], fallback: 'offline'),
       );
 
       if (marker.chord.trim().isNotEmpty) {
@@ -97,9 +93,7 @@ class OfflineChordAnalyzerService {
       }
     }
 
-    markers.sort(
-      (left, right) => left.timeMs.compareTo(right.timeMs),
-    );
+    markers.sort((left, right) => left.timeMs.compareTo(right.timeMs));
 
     return OfflineChordAnalysisResult(
       durationMs: _asInt(map['durationMs']),
@@ -120,10 +114,7 @@ class OfflineChordAnalyzerService {
     final first = timeSignature.split('/').first.trim();
     final parsed = int.tryParse(first);
 
-    if (parsed == null || parsed <= 0 || parsed > 12) {
-      return 4;
-    }
-
+    if (parsed == null || parsed <= 0 || parsed > 12) return 4;
     return parsed;
   }
 
@@ -134,7 +125,6 @@ class OfflineChordAnalyzerService {
 
   static int _asInt(dynamic value, {int fallback = 0}) {
     if (value is int) return value;
-    if (value is double) return value.round();
     if (value is num) return value.round();
     if (value is String) return int.tryParse(value.trim()) ?? fallback;
     return fallback;
@@ -142,7 +132,6 @@ class OfflineChordAnalyzerService {
 
   static double _asDouble(dynamic value, {double fallback = 0}) {
     if (value is double) return value;
-    if (value is int) return value.toDouble();
     if (value is num) return value.toDouble();
     if (value is String) return double.tryParse(value.trim()) ?? fallback;
     return fallback;
@@ -150,11 +139,7 @@ class OfflineChordAnalyzerService {
 
   static String _asString(dynamic value, {String fallback = ''}) {
     if (value == null) return fallback;
-
     final text = value.toString().trim();
-
-    if (text.isEmpty) return fallback;
-
-    return text;
+    return text.isEmpty ? fallback : text;
   }
 }
