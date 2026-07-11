@@ -250,7 +250,7 @@ class SongContentNormalizer {
       _angleChordPattern,
       (match) {
         final chord = match.group(1)!.replaceAll(' ', '');
-        return '{$chord}';
+        return '{${_normalizeEnharmonicChord(chord)}}';
       },
     );
 
@@ -324,7 +324,68 @@ class SongContentNormalizer {
       previousWasBlank = false;
     }
 
-    return cleanedLines.join('\n').replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+    return normalizeUnsupportedEnharmonicChords(
+      cleanedLines.join('\n').replaceAll(RegExp(r'\n{3,}'), '\n\n').trim(),
+    );
+  }
+
+  static String normalizeUnsupportedEnharmonicChords(String input) {
+    return input.replaceAllMapped(
+      RegExp(r'\{([^}]+)\}'),
+      (match) => '{${_normalizeEnharmonicChord(match.group(1) ?? '')}}',
+    );
+  }
+
+  static String _normalizeEnharmonicChord(String chord) {
+    final clean = chord.trim();
+    if (clean.isEmpty) return clean;
+    if (RegExp(r'^N\.?C\.?$', caseSensitive: false).hasMatch(clean)) {
+      return 'N.C.';
+    }
+
+    final slashIndex = clean.indexOf('/');
+    if (slashIndex < 0) {
+      return _normalizeChordLead(clean);
+    }
+
+    final lead = clean.substring(0, slashIndex);
+    final bass = clean.substring(slashIndex + 1);
+    return '${_normalizeChordLead(lead)}/${_normalizeChordBass(bass)}';
+  }
+
+  static String _normalizeChordLead(String value) {
+    final match = RegExp(r'^([A-Ga-g])([#b]?)(.*)$').firstMatch(value.trim());
+    if (match == null) return value.trim();
+    final normalizedRoot = _normalizeEnharmonicNote(
+      '${match.group(1)!.toUpperCase()}${match.group(2) ?? ''}',
+    );
+    return '$normalizedRoot${match.group(3) ?? ''}';
+  }
+
+  static String _normalizeChordBass(String value) {
+    final match = RegExp(r'^([A-Ga-g])([#b]?)(.*)$').firstMatch(value.trim());
+    if (match == null) return value.trim();
+    final normalizedRoot = _normalizeEnharmonicNote(
+      '${match.group(1)!.toUpperCase()}${match.group(2) ?? ''}',
+    );
+    return '$normalizedRoot${match.group(3) ?? ''}';
+  }
+
+  static String _normalizeEnharmonicNote(String note) {
+    switch (note.trim().toUpperCase()) {
+      case 'B#':
+        return 'C';
+      case 'E#':
+        return 'F';
+      case 'CB':
+        return 'B';
+      case 'FB':
+        return 'E';
+      default:
+        final clean = note.trim();
+        if (clean.isEmpty) return clean;
+        return '${clean.substring(0, 1).toUpperCase()}${clean.length > 1 ? clean.substring(1) : ''}';
+    }
   }
 
   static (String, String)? _parseDashHeader(String line) {
@@ -551,7 +612,7 @@ class SongContentNormalizer {
           return token;
         }
 
-        return '$prefix{$chord}$suffix';
+        return '$prefix{${_normalizeEnharmonicChord(chord)}}$suffix';
       },
     );
   }

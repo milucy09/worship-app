@@ -38,6 +38,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await _backupService.exportBackup(
         songs: store.songs,
         lineups: store.lineups,
+        includeAudio: false,
       );
 
       if (!mounted) {
@@ -47,7 +48,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Backup created and opened for sharing.',
+            'Backup created and opened for sharing. MP3/audio files are skipped for safer backup.',
           ),
         ),
       );
@@ -82,7 +83,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return;
       }
 
-      await context.read<AppStore>().mergeImport(
+      final report = await context.read<AppStore>().mergeImport(
             songs: payload.songs,
             lineups: payload.lineups,
           );
@@ -93,10 +94,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            'Imported ${payload.songs.length} songs and '
-            '${payload.lineups.length} lineups.',
-          ),
+          content: Text(report.summary),
         ),
       );
     } catch (error) {
@@ -130,210 +128,266 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     final settings = context.watch<SettingsController>();
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(
-        16,
-        8,
-        16,
-        32,
-      ),
-      children: [
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+          children: [
+            _buildAppearanceCard(context, settings),
+            const SizedBox(height: 8),
+            _buildBackupCard(context),
+            const SizedBox(height: 8),
+            _buildOfflineCard(context),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildAppearanceCard(
+    BuildContext context,
+    SettingsController settings,
+  ) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
               children: [
-                Text(
-                  'Appearance',
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const SizedBox(height: 14),
-                DropdownButtonFormField<ThemeMode>(
-                  initialValue: settings.themeMode,
-                  decoration: const InputDecoration(
-                    labelText: 'Theme',
-                    prefixIcon: Icon(Icons.palette_outlined),
-                  ),
-                  items: const [
-                    DropdownMenuItem(
-                      value: ThemeMode.system,
-                      child: Text('Follow system'),
-                    ),
-                    DropdownMenuItem(
-                      value: ThemeMode.light,
-                      child: Text('Light'),
-                    ),
-                    DropdownMenuItem(
-                      value: ThemeMode.dark,
-                      child: Text('Dark'),
-                    ),
-                  ],
-                  onChanged: (value) {
-                    if (value != null) {
-                      settings.setThemeMode(value);
-                    }
-                  },
-                ),
-                const SizedBox(height: 18),
-                Text(
-                  'Lyrics font size: '
-                  '${settings.fontSize.round()}',
-                ),
-                Slider(
-                  min: 8,
-                  max: 34,
-                  divisions: 22,
-                  value: settings.fontSize.clamp(8.0, 34.0),
-                  onChanged: settings.setFontSize,
-                ),
-                const SizedBox(height: 8),
-                const Text('Chord text color'),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: [
-                    for (final color in _colors)
-                      InkWell(
-                        borderRadius: BorderRadius.circular(30),
-                        onTap: () {
-                          settings.setChordColor(color);
-                        },
-                        child: Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: color,
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: settings.chordColor.toARGB32() ==
-                                      color.toARGB32()
-                                  ? Theme.of(context).colorScheme.onSurface
-                                  : Colors.transparent,
-                              width: 3,
-                            ),
-                          ),
-                          child:
-                              settings.chordColor.toARGB32() == color.toARGB32()
-                                  ? const Icon(
-                                      Icons.check,
-                                      color: Colors.white,
-                                    )
-                                  : null,
+                const Icon(Icons.palette_outlined),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Appearance',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w800,
                         ),
-                      ),
-                  ],
+                  ),
                 ),
-                const SizedBox(height: 12),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text(
-                    'Display flat chords (♭)',
-                  ),
-                  subtitle: Text(
-                    settings.preferFlats
-                        ? 'Examples: Db, Eb, Gb, Ab, Bb'
-                        : 'Currently displaying sharp '
-                            'chords: C#, D#, F#, G#, A#',
-                  ),
-                  value: settings.preferFlats,
-                  onChanged: settings.setPreferFlats,
+                Text(
+                  '${settings.fontSize.round()}px',
+                  style: Theme.of(context).textTheme.labelLarge,
                 ),
               ],
             ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+            const SizedBox(height: 10),
+            DropdownButtonFormField<ThemeMode>(
+              initialValue: settings.themeMode,
+              decoration: const InputDecoration(
+                isDense: true,
+                labelText: 'Theme',
+                prefixIcon: Icon(Icons.dark_mode_outlined),
+              ),
+              items: const [
+                DropdownMenuItem(
+                  value: ThemeMode.system,
+                  child: Text('Follow system'),
+                ),
+                DropdownMenuItem(
+                  value: ThemeMode.light,
+                  child: Text('Light'),
+                ),
+                DropdownMenuItem(
+                  value: ThemeMode.dark,
+                  child: Text('Dark'),
+                ),
+              ],
+              onChanged: (value) {
+                if (value != null) {
+                  settings.setThemeMode(value);
+                }
+              },
+            ),
+            const SizedBox(height: 6),
+            Row(
               children: [
-                Text(
-                  'Backup & Import',
-                  style: Theme.of(context).textTheme.titleLarge,
+                const Icon(Icons.format_size, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Slider(
+                    min: 8,
+                    max: 34,
+                    divisions: 22,
+                    value: settings.fontSize.clamp(8.0, 34.0),
+                    onChanged: settings.setFontSize,
+                  ),
                 ),
-                const SizedBox(height: 6),
-                const Text(
-                  'The full Worship Team backup includes '
-                  'songs, lyrics, chords, lineups, leaders, '
-                  'live keys, and attached MP3/audio files.',
+              ],
+            ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                const Icon(Icons.color_lens_outlined, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final color in _colors)
+                        InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () {
+                            settings.setChordColor(color);
+                          },
+                          child: Container(
+                            width: 30,
+                            height: 30,
+                            decoration: BoxDecoration(
+                              color: color,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: settings.chordColor.toARGB32() ==
+                                        color.toARGB32()
+                                    ? Theme.of(context).colorScheme.onSurface
+                                    : Colors.transparent,
+                                width: 3,
+                              ),
+                            ),
+                            child: settings.chordColor.toARGB32() ==
+                                    color.toARGB32()
+                                ? const Icon(
+                                    Icons.check,
+                                    color: Colors.white,
+                                    size: 16,
+                                  )
+                                : null,
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 14),
+              ],
+            ),
+            const SizedBox(height: 4),
+            SwitchListTile(
+              dense: true,
+              visualDensity: VisualDensity.compact,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Display flat chords (♭)'),
+              subtitle: Text(
+                settings.preferFlats
+                    ? 'Examples: Db, Eb, Gb, Ab, Bb'
+                    : 'Currently using sharp chords: C#, D#, F#, G#, A#',
+              ),
+              value: settings.preferFlats,
+              onChanged: settings.setPreferFlats,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBackupCard(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.backup_outlined),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Backup & Import',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
                 FilledButton.tonalIcon(
                   onPressed: _busy ? null : _exportBackup,
-                  icon: const Icon(Icons.backup_outlined),
-                  label: const Text(
-                    'Create and share backup',
-                  ),
+                  icon: const Icon(Icons.ios_share, size: 18),
+                  label: const Text('Create backup'),
                 ),
-                const SizedBox(height: 8),
                 OutlinedButton.icon(
                   onPressed: _busy ? null : _importBackup,
-                  icon: const Icon(Icons.restore),
-                  label: const Text(
-                    'Import Worship Team backup',
-                  ),
+                  icon: const Icon(Icons.restore, size: 18),
+                  label: const Text('Import backup'),
                 ),
-                const SizedBox(height: 18),
-                const Divider(),
-                const SizedBox(height: 10),
-                Text(
-                  'External song importer',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  'Import selected Praise and Worship songs '
-                  'from a Guitar Songs .gs3 backup. '
-                  'High-confidence worship songs will be '
-                  'automatically selected for review.',
-                ),
-                const SizedBox(height: 12),
                 FilledButton.icon(
                   onPressed: _busy ? null : _openGuitarSongsImporter,
-                  icon: const Icon(Icons.library_music),
-                  label: const Text(
-                    'Import Guitar Songs backup (.gs3)',
-                  ),
+                  icon: const Icon(Icons.library_music, size: 18),
+                  label: const Text('.gs3 songs'),
                 ),
-                if (_busy) ...[
-                  const SizedBox(height: 14),
-                  const LinearProgressIndicator(),
-                ],
               ],
             ),
-          ),
+            const SizedBox(height: 8),
+            const Text(
+              'GS3 import filters praise/worship songs, blocks exact duplicates, and marks alternate arrangements for owner review.',
+            ),
+            if (_busy) ...[
+              const SizedBox(height: 10),
+              const LinearProgressIndicator(),
+            ],
+          ],
         ),
-        const SizedBox(height: 12),
-        const Card(
-          child: Padding(
-            padding: EdgeInsets.all(16),
-            child: Column(
+      ),
+    );
+  }
+
+  Widget _buildOfflineCard(BuildContext context) {
+    final settings = context.watch<SettingsController>();
+    final store = context.watch<AppStore>();
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  'Offline-first',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 18,
+                const Icon(Icons.offline_bolt_outlined),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Offline-first: songs and lineups stay on this device. Lite Mode keeps startup, imports, and scrolling safer on low-memory phones.',
+                    style: Theme.of(context).textTheme.bodyMedium,
                   ),
-                ),
-                SizedBox(height: 6),
-                Text(
-                  'Songs and lineups are stored locally. '
-                  'QR sharing works device-to-device, and '
-                  'no account or internet connection is '
-                  'required for the core worship-team '
-                  'features.',
                 ),
               ],
             ),
-          ),
+            const SizedBox(height: 6),
+            SwitchListTile(
+              dense: true,
+              visualDensity: VisualDensity.compact,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Lite Mode for low-memory phones'),
+              subtitle: Text(
+                settings.lowResourceMode
+                    ? 'ON: smaller import batches, safer startup, smoother compact lists.'
+                    : 'OFF: normal mode for stronger phones/tablets.',
+              ),
+              value: settings.lowResourceMode,
+              onChanged: settings.setLowResourceMode,
+            ),
+            if (store.startupWarning != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                store.startupWarning!,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.secondary,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ],
         ),
-      ],
+      ),
     );
   }
 }

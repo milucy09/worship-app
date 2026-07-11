@@ -11,9 +11,10 @@ import '../models/local_audio_match.dart';
 import '../models/song.dart';
 
 class SongEditorScreen extends StatefulWidget {
-  const SongEditorScreen({super.key, this.song});
+  const SongEditorScreen({super.key, this.song, this.initialArtist});
 
   final WorshipSong? song;
+  final String? initialArtist;
 
   @override
   State<SongEditorScreen> createState() => _SongEditorScreenState();
@@ -61,7 +62,9 @@ class _SongEditorScreenState extends State<SongEditorScreen> {
     final song = widget.song;
     _uid = song?.uid ?? const Uuid().v4();
     _title = TextEditingController(text: song?.title ?? '');
-    _artist = TextEditingController(text: song?.artist ?? '');
+    _artist = TextEditingController(
+      text: song?.artist ?? widget.initialArtist ?? '',
+    );
     _bpm = TextEditingController(text: _initialBpmText(song));
     _timeSignature = TextEditingController(
       text: _initialTimeSignatureText(song),
@@ -385,9 +388,9 @@ class _SongEditorScreenState extends State<SongEditorScreen> {
         return AlertDialog(
           title: const Text('No local audio found'),
           content: SelectableText(
-            'No matching MP3/audio was found on this device.\n\n'
-            'For copyright safety, the app will not automatically download copyrighted MP3/audio. '
-            'Download or purchase audio legally, then attach it manually.\n\n'
+            'No exact full-title MP3/audio match was found on this device.\n\n'
+            'For safety, the app rejects partial matches like Beautiful → Beautiful Saviour. '
+            'Rename the correct file to match the full song title, or attach it manually after checking.\n\n'
             'Legal search link:\n$searchUri',
           ),
           actions: [

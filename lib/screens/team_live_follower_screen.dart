@@ -7,6 +7,7 @@ import '../core/app_store.dart';
 import '../core/chord_transposer.dart';
 import '../core/settings_controller.dart';
 import '../core/song_content_normalizer.dart';
+import '../core/youtube_video_link_helper.dart';
 import '../models/lineup.dart';
 import '../models/song.dart';
 import '../models/team_live_session.dart';
@@ -235,17 +236,16 @@ class _TeamLiveFollowerScreenState extends State<TeamLiveFollowerScreen> {
     required AppStore store,
     required String baseName,
   }) {
-    final cleanedBaseName = baseName.trim().isEmpty
-        ? 'Team Live Lineup'
-        : baseName.trim();
+    final cleanedBaseName =
+        baseName.trim().isEmpty ? 'Team Live Lineup' : baseName.trim();
 
     final baseCopyName = '$cleanedBaseName - Team Live Copy';
 
     var candidate = baseCopyName;
     var counter = 2;
 
-    while (
-        store.lineups.any((lineup) => lineup.name.toLowerCase() == candidate.toLowerCase())) {
+    while (store.lineups.any(
+        (lineup) => lineup.name.toLowerCase() == candidate.toLowerCase())) {
       candidate = '$baseCopyName $counter';
       counter++;
     }
@@ -363,7 +363,8 @@ class _TeamLiveFollowerScreenState extends State<TeamLiveFollowerScreen> {
       song?.content ?? '',
     );
 
-    final lyricsOnlyContent = _removeYoutubeUrlLine(normalizedContent);
+    final lyricsOnlyContent =
+        YoutubeVideoLinkHelper.removeMetadataLines(normalizedContent);
 
     final displayedContent = song == null
         ? ''

@@ -22,6 +22,10 @@ class AudioChordAnalysisResult {
     this.mode,
     this.beatsPerBar,
     this.detectedTimeSignature,
+    this.firstBeatMs,
+    this.beatMs,
+    this.barMs,
+    this.timingConfidence,
   });
 
   final int durationMs;
@@ -38,6 +42,15 @@ class AudioChordAnalysisResult {
   final String? mode;
   final int? beatsPerBar;
   final String? detectedTimeSignature;
+
+  /// Chordify-style timing metadata from the server.
+  /// firstBeatMs = the first reliable beat/downbeat detected in the audio.
+  /// beatMs/barMs = beat/bar grid spacing used by the analyzer.
+  /// timingConfidence = 0-100 confidence score.
+  final int? firstBeatMs;
+  final double? beatMs;
+  final double? barMs;
+  final int? timingConfidence;
 }
 
 class AudioChordAnalysisService {
@@ -89,18 +102,19 @@ class AudioChordAnalysisService {
       'highConfidence': '$highConfidence',
       'forceBpmDetection': 'true',
       'clientFileSizeMb': fileSizeMb.toStringAsFixed(2),
+      'timingSyncMode': 'true',
     });
 
     final streamed = await request.send().timeout(
-          const Duration(minutes: 20),
-          onTimeout: () {
-            throw TimeoutException(
-              'Cloud analyzer did not finish within 20 minutes. '
-              'Audio file is ${fileSizeMb.toStringAsFixed(1)} MB. '
-              'Use Wi-Fi, a smaller/compressed MP3, or the local PC analyzer.',
-            );
-          },
+      const Duration(minutes: 20),
+      onTimeout: () {
+        throw TimeoutException(
+          'Cloud analyzer did not finish within 20 minutes. '
+          'Audio file is ${fileSizeMb.toStringAsFixed(1)} MB. '
+          'Use Wi-Fi, a smaller/compressed MP3, or the local PC analyzer.',
         );
+      },
+    );
 
     final response = await http.Response.fromStream(streamed);
 
@@ -140,6 +154,10 @@ class AudioChordAnalysisService {
         timeMs: timeMs,
         chord: chord.isEmpty ? song.originalKey : chord,
         note: note.isEmpty ? 'Server Draft' : note,
+        durationMs: _asIntOrNull(map['durationMs']),
+        confidence: _asDoubleOrNull(map['confidence']),
+        source: '${map['source'] ?? 'Server'}'.trim(),
+        verified: map['verified'] == true,
       );
     }).toList()
       ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
@@ -163,6 +181,14 @@ class AudioChordAnalysisService {
       detectedTimeSignature: decoded['detectedTimeSignature'] == null
           ? null
           : '${decoded['detectedTimeSignature']}',
+      firstBeatMs: _asIntOrNull(
+        decoded['firstBeatMs'] ??
+            decoded['gridStartMs'] ??
+            decoded['firstDownbeatMs'],
+      ),
+      beatMs: _asDoubleOrNull(decoded['beatMs']),
+      barMs: _asDoubleOrNull(decoded['barMs']),
+      timingConfidence: _asIntOrNull(decoded['timingConfidence']),
     );
   }
 

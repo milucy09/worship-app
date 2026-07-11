@@ -59,7 +59,7 @@ class PremiumScreen extends StatelessWidget {
                   Text(
                     premium.premiumUnlocked
                         ? 'All premium worship tools are available on this device.'
-                        : 'Best for worship teams who use practice video, YouTube practice, QR sharing, backup, and advanced tools.',
+                        : 'Best for worship teams who use practice video, YouTube video links, QR sharing, backup, and advanced tools.',
                     textAlign: TextAlign.center,
                   ),
                   if (lockedFeature != null && !premium.premiumUnlocked) ...[

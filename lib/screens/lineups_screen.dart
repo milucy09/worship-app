@@ -9,6 +9,7 @@ import '../models/song.dart';
 import '../services/team_live_sync_service.dart';
 import 'live_lineup_player_screen.dart';
 import 'song_detail_screen.dart';
+import 'song_editor_screen.dart';
 import 'team_live_join_screen.dart';
 import '../models/team_live_session.dart';
 
@@ -427,20 +428,23 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
     }
   }
 
-  Future<void> _addSong() async {
+  Future<WorshipSong?> _pickSongFromLibrary({
+    required String title,
+    String? currentSongUid,
+  }) async {
     final store = context.read<AppStore>();
 
-    final selectedSong = await showModalBottomSheet<WorshipSong>(
+    return showModalBottomSheet<WorshipSong>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       builder: (context) {
         var query = '';
 
         return StatefulBuilder(
           builder: (context, setSheetState) {
+            final search = query.toLowerCase().trim();
             final filteredSongs = store.songs.where((song) {
-              final search = query.toLowerCase().trim();
-
               if (search.isEmpty) {
                 return true;
               }
@@ -456,25 +460,42 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
                     ),
               );
 
-            return SafeArea(
+            return Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(context).viewInsets.bottom,
+              ),
               child: DraggableScrollableSheet(
                 expand: false,
-                initialChildSize: 0.85,
+                initialChildSize: 0.88,
                 minChildSize: 0.50,
-                maxChildSize: 0.95,
+                maxChildSize: 0.96,
                 builder: (context, scrollController) {
                   return Column(
                     children: [
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Text(
-                              'Add song to lineup',
-                              style: Theme.of(context).textTheme.titleLarge,
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    title,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleLarge
+                                        ?.copyWith(fontWeight: FontWeight.w900),
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: 'Close',
+                                  onPressed: () => Navigator.pop(context),
+                                  icon: const Icon(Icons.close),
+                                ),
+                              ],
                             ),
-                            const SizedBox(height: 12),
+                            const SizedBox(height: 8),
                             TextField(
                               autofocus: true,
                               decoration: const InputDecoration(
@@ -497,16 +518,20 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
                               )
                             : ListView.builder(
                                 controller: scrollController,
+                                keyboardDismissBehavior:
+                                    ScrollViewKeyboardDismissBehavior.onDrag,
                                 itemCount: filteredSongs.length,
                                 itemBuilder: (context, index) {
                                   final song = filteredSongs[index];
+                                  final isCurrent = song.uid == currentSongUid;
 
                                   final alreadyAdded = _entries.any(
-                                    (entry) => entry.songUid == song.uid,
+                                    (entry) =>
+                                        entry.songUid == song.uid && !isCurrent,
                                   );
 
                                   return ListTile(
-                                    enabled: !alreadyAdded,
+                                    enabled: !alreadyAdded && !isCurrent,
                                     leading: CircleAvatar(
                                       child: Text(song.originalKey),
                                     ),
@@ -522,12 +547,17 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                     ),
-                                    trailing: alreadyAdded
+                                    trailing: isCurrent
                                         ? const Chip(
-                                            label: Text('Added'),
+                                            label: Text('Current'),
                                           )
-                                        : const Icon(Icons.add),
-                                    onTap: alreadyAdded
+                                        : alreadyAdded
+                                            ? const Chip(
+                                                label: Text('Added'),
+                                              )
+                                            : const Icon(
+                                                Icons.check_circle_outline),
+                                    onTap: alreadyAdded || isCurrent
                                         ? null
                                         : () {
                                             Navigator.pop(context, song);
@@ -544,6 +574,12 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
           },
         );
       },
+    );
+  }
+
+  Future<void> _addSong() async {
+    final selectedSong = await _pickSongFromLibrary(
+      title: 'Add song to lineup',
     );
 
     if (selectedSong == null) {
@@ -566,8 +602,11 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
     required WorshipSong? song,
   }) async {
     final leaderController = TextEditingController(text: entry.leader);
+    var selectedSong =
+        song ?? context.read<AppStore>().songByUid(entry.songUid);
+    var selectedSongUid = entry.songUid;
     var selectedKey = entry.keyOverride.isEmpty
-        ? song?.originalKey ?? 'C'
+        ? selectedSong?.originalKey ?? 'C'
         : entry.keyOverride;
 
     final updatedEntry = await showDialog<LineupEntry>(
@@ -575,14 +614,117 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
       builder: (dialogContext) {
         return StatefulBuilder(
           builder: (context, setDialogState) {
+            final selectedTitle = selectedSong?.title ?? 'Missing song';
+            final selectedArtist = selectedSong?.artist.trim() ?? '';
+
             return AlertDialog(
-              title: Text(
-                song == null ? 'Edit lineup song' : song.title,
-              ),
+              title: const Text('Edit lineup song'),
               content: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: Theme.of(context).dividerColor,
+                        ),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Icon(Icons.music_note_outlined),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  selectedTitle,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w900,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  selectedArtist.isEmpty
+                                      ? 'Unknown artist / ministry'
+                                      : selectedArtist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: () async {
+                              final replacement = await _pickSongFromLibrary(
+                                title: 'Change song in lineup',
+                                currentSongUid: selectedSongUid,
+                              );
+
+                              if (replacement == null) {
+                                return;
+                              }
+
+                              setDialogState(() {
+                                selectedSong = replacement;
+                                selectedSongUid = replacement.uid;
+                                selectedKey = replacement.originalKey;
+                              });
+                            },
+                            icon: const Icon(Icons.swap_horiz),
+                            label: const Text('Change song'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: FilledButton.tonalIcon(
+                            onPressed: selectedSong == null
+                                ? null
+                                : () async {
+                                    await Navigator.of(context)
+                                        .push<WorshipSong>(
+                                      MaterialPageRoute(
+                                        builder: (_) => SongEditorScreen(
+                                          song: selectedSong,
+                                        ),
+                                      ),
+                                    );
+
+                                    if (!context.mounted) return;
+
+                                    final refreshed = context
+                                        .read<AppStore>()
+                                        .songByUid(selectedSongUid);
+
+                                    if (refreshed != null) {
+                                      setDialogState(() {
+                                        selectedSong = refreshed;
+                                        selectedKey = selectedKey.isEmpty
+                                            ? refreshed.originalKey
+                                            : selectedKey;
+                                      });
+                                    }
+                                  },
+                            icon: const Icon(Icons.edit_note),
+                            label: const Text('Edit lyrics/chords'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
                     TextField(
                       controller: leaderController,
                       textInputAction: TextInputAction.next,
@@ -614,12 +756,12 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
                         });
                       },
                     ),
-                    if (song != null) ...[
+                    if (selectedSong != null) ...[
                       const SizedBox(height: 10),
                       Align(
                         alignment: Alignment.centerLeft,
                         child: Text(
-                          'Original key: ${song.originalKey}',
+                          'Original key: ${selectedSong!.originalKey}',
                           style: Theme.of(context).textTheme.labelMedium,
                         ),
                       ),
@@ -638,7 +780,8 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
                   onPressed: () {
                     Navigator.pop(
                       dialogContext,
-                      entry.copyWith(
+                      LineupEntry(
+                        songUid: selectedSongUid,
                         leader: leaderController.text.trim(),
                         keyOverride: selectedKey,
                       ),
@@ -828,6 +971,14 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
                 );
               }
 
+              if (value == 'edit_content' && song != null) {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => SongEditorScreen(song: song),
+                  ),
+                );
+              }
+
               if (value == 'remove') {
                 _removeEntry(index);
               }
@@ -846,11 +997,15 @@ class _LineupEditorScreenState extends State<LineupEditorScreen> {
               const PopupMenuDivider(),
               const PopupMenuItem(
                 value: 'edit',
-                child: Text('Edit leader / key'),
+                child: Text('Edit song / leader / key'),
               ),
               const PopupMenuItem(
                 value: 'open',
                 child: Text('Open live song'),
+              ),
+              const PopupMenuItem(
+                value: 'edit_content',
+                child: Text('Edit lyrics/chords'),
               ),
               const PopupMenuDivider(),
               const PopupMenuItem(

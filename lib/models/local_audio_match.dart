@@ -15,8 +15,8 @@ class LocalAudioMatch {
   final int sizeBytes;
   final DateTime? modifiedAt;
 
-  bool get isStrongMatch => score >= 0.76;
-  bool get isPossibleMatch => score >= 0.52;
+  bool get isStrongMatch => score >= 0.94;
+  bool get isPossibleMatch => score >= 0.90;
 
   String get scoreLabel => '${(score * 100).round()}% match';
 

@@ -13,6 +13,7 @@ import '../core/app_store.dart';
 import '../core/chord_analysis_alignment_service.dart';
 import '../core/chord_learning_memory_service.dart';
 import '../core/chord_timeline_store.dart';
+import '../core/local_audio_match_service.dart';
 import '../core/offline_chord_analyzer_service.dart';
 import '../core/song_content_normalizer.dart';
 import '../core/worship_clean_chord_service.dart';
@@ -100,6 +101,15 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   String? _detectedAnalyzerEngine;
   String? _bpmAnalysisNote;
 
+  // Phase 4U: Chordify-style timing sync.
+  // The analyzer can return the real first beat/downbeat, beat length and bar
+  // length. We use these for the highlighted beat/bar and for snapping chord
+  // blocks to the audio grid.
+  int _gridStartOffsetMs = 0;
+  double? _analyzerBeatMs;
+  double? _analyzerBarMs;
+  int? _timingConfidence;
+
   int _learningSampleCount = 0;
   int _learningSuggestionCount = 0;
 
@@ -159,9 +169,25 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     }
   }
 
-  double get _beatMs => 60000 / _effectiveBpm;
+  double get _beatMs {
+    final serverBeatMs = _analyzerBeatMs;
+    if (serverBeatMs != null && serverBeatMs >= 180 && serverBeatMs <= 2400) {
+      return serverBeatMs;
+    }
+    return 60000 / _effectiveBpm;
+  }
 
-  double get _barMs => _beatMs * _beatsPerBar;
+  double get _barMs {
+    final serverBarMs = _analyzerBarMs;
+    if (serverBarMs != null && serverBarMs >= 600 && serverBarMs <= 20000) {
+      return serverBarMs;
+    }
+    return _beatMs * _beatsPerBar;
+  }
+
+  int _gridPositionMs(Duration position) {
+    return math.max(0, position.inMilliseconds - _gridStartOffsetMs);
+  }
 
   String get _analysisKeyGuide {
     final detected = _detectedKey?.trim();
@@ -176,18 +202,23 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
   int get _currentBar {
     if (_barMs <= 0) return 0;
-    return (_position.inMilliseconds / _barMs).floor();
+    return (_gridPositionMs(_position) / _barMs).floor();
   }
 
   int get _currentBeat {
     if (_beatMs <= 0 || _barMs <= 0) return 0;
-    return ((_position.inMilliseconds % _barMs) / _beatMs).floor();
+    return ((_gridPositionMs(_position) % _barMs) / _beatMs).floor();
   }
 
   int get _totalBars {
-    final durationBars = _duration.inMilliseconds <= 0 || _barMs <= 0
+    final effectiveDurationMs = math.max(
+      0,
+      _duration.inMilliseconds - _gridStartOffsetMs,
+    );
+
+    final durationBars = effectiveDurationMs <= 0 || _barMs <= 0
         ? 16
-        : (_duration.inMilliseconds / _barMs).ceil() + 1;
+        : (effectiveDurationMs / _barMs).ceil() + 1;
 
     final markerBars = _markers.isEmpty || _barMs <= 0
         ? 0
@@ -364,6 +395,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         detectedKey: key,
         targetBars: targetBars,
         durationMs: _duration.inMilliseconds,
+        gridStartOffsetMs: _gridStartOffsetMs,
+        beatMs: _analyzerBeatMs,
+        barMs: _analyzerBarMs,
+        timingConfidence: _timingConfidence,
       );
     }
 
@@ -382,6 +417,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     final savedBpm = _asIntOrNull(metadata['bpm']);
     final savedBars = _asIntOrNull(metadata['targetBars']);
     final savedDuration = _asIntOrNull(metadata['durationMs']);
+    final savedGridStart = _asIntOrNull(metadata['gridStartOffsetMs']);
+    final savedBeatMs = _asDoubleOrNull(metadata['beatMs']);
+    final savedBarMs = _asDoubleOrNull(metadata['barMs']);
+    final savedTimingConfidence = _asIntOrNull(metadata['timingConfidence']);
     final savedKey = '${metadata['detectedKey'] ?? ''}'.trim();
     final savedTimeSignature = '${metadata['timeSignature'] ?? ''}'.trim();
     final savedBeats = _beatsPerBarFromSignature(savedTimeSignature);
@@ -403,6 +442,22 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       _duration = Duration(milliseconds: savedDuration);
     }
 
+    if (savedGridStart != null && savedGridStart >= 0) {
+      _gridStartOffsetMs = savedGridStart.clamp(0, 120000).toInt();
+    }
+
+    if (savedBeatMs != null && savedBeatMs >= 180 && savedBeatMs <= 2400) {
+      _analyzerBeatMs = savedBeatMs;
+    }
+
+    if (savedBarMs != null && savedBarMs >= 600 && savedBarMs <= 20000) {
+      _analyzerBarMs = savedBarMs;
+    }
+
+    if (savedTimingConfidence != null) {
+      _timingConfidence = savedTimingConfidence.clamp(0, 100).toInt();
+    }
+
     if (savedKey.isNotEmpty) {
       _detectedKey = savedKey;
       _detectedKeyConfidence ??= 0.90;
@@ -414,6 +469,13 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     if (value is int) return value;
     if (value is num) return value.round();
     return int.tryParse(value.toString().trim());
+  }
+
+  double? _asDoubleOrNull(Object? value) {
+    if (value == null) return null;
+    if (value is double) return value;
+    if (value is num) return value.toDouble();
+    return double.tryParse(value.toString().trim());
   }
 
   int? _beatsPerBarFromSignature(String value) {
@@ -430,9 +492,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
   }) async {
     if (!mounted) return;
 
-    final cleanKey = detectedKey.trim().isEmpty
-        ? _song.originalKey
-        : detectedKey.trim();
+    final cleanKey =
+        detectedKey.trim().isEmpty ? _song.originalKey : detectedKey.trim();
 
     final updatedContent = _upsertTimelineMetadataInContent(
       content: _song.content,
@@ -523,6 +584,13 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       if (audioPath == null || audioPath.trim().isEmpty) {
         throw StateError(
           'This song has no attached MP3/audio. Attach MP3/audio in Edit Song first.',
+        );
+      }
+
+      if (!const LocalAudioMatchService()
+          .isStrictAudioFileMatch(_song, audioPath)) {
+        throw StateError(
+          'Attached audio filename does not exactly match "${_song.title}". Reattach the correct MP3/audio file.',
         );
       }
 
@@ -662,8 +730,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     if (!mounted) return;
 
     setState(() {
-      _analysisError =
-          'Cloud analyzer is not ready.\n\n'
+      _analysisError = 'Cloud analyzer is not ready.\n\n'
           'Server URL: $_audioAnalyzerBaseUrl\n\n'
           'Open the Render URL or /health once, then tap Server again. '
           'Use Offline only manually if your phone supports the audio codec.';
@@ -1467,15 +1534,13 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     return value.clamp(0.0, 1.0).toDouble();
   }
 
-
   int _inferBeatsPerBarFromMarkers({
     required List<ChordTimelineMarker> markers,
     required int durationMs,
     required int fallback,
   }) {
-    final safeFallback = fallback == 3 || fallback == 4 || fallback == 6
-        ? fallback
-        : 4;
+    final safeFallback =
+        fallback == 3 || fallback == 4 || fallback == 6 ? fallback : 4;
 
     if (markers.length < 6 || durationMs <= 0) {
       return safeFallback;
@@ -1551,6 +1616,257 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
           '$detectedBars bars • ${(estimate.confidence * 100).round()}% grid confidence'
           '${cleanKey == null || cleanKey.isEmpty ? '' : ' • key $cleanKey'}';
     });
+  }
+
+  void _applyAnalyzerTimingSync({
+    required String sourceName,
+    int? firstBeatMs,
+    double? beatMs,
+    double? barMs,
+    int? timingConfidence,
+  }) {
+    final cleanFirstBeat = firstBeatMs == null
+        ? null
+        : firstBeatMs.clamp(0, math.max(0, _duration.inMilliseconds)).toInt();
+    final cleanBeatMs =
+        beatMs == null || beatMs < 180 || beatMs > 2400 ? null : beatMs;
+    final cleanBarMs =
+        barMs == null || barMs < 600 || barMs > 20000 ? null : barMs;
+    final cleanConfidence = timingConfidence == null
+        ? null
+        : timingConfidence.clamp(0, 100).toInt();
+
+    if (cleanFirstBeat == null && cleanBeatMs == null && cleanBarMs == null) {
+      return;
+    }
+
+    setState(() {
+      if (cleanFirstBeat != null) _gridStartOffsetMs = cleanFirstBeat;
+      if (cleanBeatMs != null) _analyzerBeatMs = cleanBeatMs;
+      if (cleanBarMs != null) _analyzerBarMs = cleanBarMs;
+      if (cleanConfidence != null) _timingConfidence = cleanConfidence;
+
+      final syncText = [
+        'Timing Sync',
+        if (cleanFirstBeat != null)
+          'first beat ${_format(Duration(milliseconds: cleanFirstBeat))}',
+        if (cleanBeatMs != null)
+          '${(60000 / cleanBeatMs).toStringAsFixed(1)} BPM grid',
+        if (cleanConfidence != null) '$cleanConfidence% confidence',
+      ].join(' • ');
+
+      if (_bpmAnalysisNote == null || _bpmAnalysisNote!.trim().isEmpty) {
+        _bpmAnalysisNote = '$sourceName $syncText';
+      } else if (!_bpmAnalysisNote!.contains('Timing Sync')) {
+        _bpmAnalysisNote = '$_bpmAnalysisNote • $syncText';
+      }
+    });
+  }
+
+  List<ChordTimelineMarker> _snapMarkerListToCurrentGrid(
+    List<ChordTimelineMarker> markers,
+  ) {
+    if (markers.isEmpty || _beatMs <= 0) return markers;
+
+    final snapped = <ChordTimelineMarker>[];
+    final usedTimes = <int>{};
+
+    for (final marker in markers) {
+      final gridPosition = (marker.timeMs - _gridStartOffsetMs) / _beatMs;
+      var snappedTime = math
+          .max(
+            0,
+            _gridStartOffsetMs + (gridPosition.round() * _beatMs).round(),
+          )
+          .toInt();
+
+      while (usedTimes.contains(snappedTime)) {
+        snappedTime += math.max(1, (_beatMs / 2).round());
+      }
+      usedTimes.add(snappedTime);
+
+      snapped.add(marker.copyWith(timeMs: snappedTime));
+    }
+
+    return snapped..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+  }
+
+  Future<void> _shiftTimelineMarkers(int deltaMs) async {
+    if (_markers.isEmpty) return;
+
+    final shifted = _markers.map((marker) {
+      final nextMs = math.max(0, marker.timeMs + deltaMs).toInt();
+      return marker.copyWith(
+        timeMs: nextMs,
+        note: marker.note.trim().isEmpty
+            ? 'Timing adjusted ${deltaMs > 0 ? '+' : ''}$deltaMs ms'
+            : '${marker.note} • Timing ${deltaMs > 0 ? '+' : ''}$deltaMs ms',
+      );
+    }).toList()
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    setState(() {
+      _markers = shifted;
+    });
+
+    await _persistMarkers(_markers);
+  }
+
+  Future<void> _snapMarkersToBeatGrid() async {
+    if (_markers.isEmpty || _beatMs <= 0) return;
+
+    final snapped = <ChordTimelineMarker>[];
+    final usedTimes = <int>{};
+
+    for (final marker in _markers) {
+      final gridPosition = (marker.timeMs - _gridStartOffsetMs) / _beatMs;
+      final snappedTime = math
+          .max(
+            0,
+            _gridStartOffsetMs + (gridPosition.round() * _beatMs).round(),
+          )
+          .toInt();
+
+      // Avoid collapsing two different chord blocks into the exact same beat.
+      var safeTime = snappedTime;
+      while (usedTimes.contains(safeTime)) {
+        safeTime += math.max(1, (_beatMs / 2).round());
+      }
+      usedTimes.add(safeTime);
+
+      snapped.add(
+        marker.copyWith(
+          timeMs: safeTime,
+          note: marker.note.trim().isEmpty
+              ? 'Snapped to beat grid'
+              : '${marker.note} • Snapped to beat grid',
+        ),
+      );
+    }
+
+    snapped.sort((a, b) => a.timeMs.compareTo(b.timeMs));
+
+    setState(() {
+      _markers = snapped;
+    });
+
+    await _persistMarkers(_markers);
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Chord blocks snapped to beat grid.')),
+    );
+  }
+
+  Future<void> _setCurrentPositionAsFirstBeat() async {
+    final currentMs = _position.inMilliseconds.clamp(0, 120000).toInt();
+
+    setState(() {
+      _gridStartOffsetMs = currentMs;
+      _timingConfidence = 100;
+      _bpmAnalysisNote = [
+        _bpmAnalysisNote ?? 'Manual Timing Sync',
+        'First beat set at ${_format(Duration(milliseconds: currentMs))}',
+      ].join(' • ');
+    });
+
+    await _persistMarkers(_markers, updateSongMetadata: false);
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+            'First beat set at ${_format(Duration(milliseconds: currentMs))}.'),
+      ),
+    );
+  }
+
+  Future<void> _showTimingSyncSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) {
+        final bpmText =
+            _beatMs <= 0 ? '—' : (60000 / _beatMs).toStringAsFixed(1);
+        final confidence =
+            _timingConfidence == null ? 'Draft' : '${_timingConfidence}%';
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Timing Sync',
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
+                      ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'First beat ${_format(Duration(milliseconds: _gridStartOffsetMs))} • $bpmText BPM grid • $confidence',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        Navigator.pop(context);
+                        await _analyzeBpmGridFromAudio(showSnackbar: true);
+                      },
+                      icon: const Icon(Icons.auto_awesome_motion),
+                      label: const Text('Auto Detect'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        Navigator.pop(context);
+                        await _setCurrentPositionAsFirstBeat();
+                      },
+                      icon: const Icon(Icons.flag_circle_outlined),
+                      label: const Text('Tap First Beat'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        Navigator.pop(context);
+                        await _snapMarkersToBeatGrid();
+                      },
+                      icon: const Icon(Icons.grid_4x4),
+                      label: const Text('Snap to Beat'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        Navigator.pop(context);
+                        await _shiftTimelineMarkers(-120);
+                      },
+                      icon: const Icon(Icons.keyboard_double_arrow_left),
+                      label: const Text('Earlier 120ms'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        Navigator.pop(context);
+                        await _shiftTimelineMarkers(120);
+                      },
+                      icon: const Icon(Icons.keyboard_double_arrow_right),
+                      label: const Text('Later 120ms'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Use this when chords are correct but change early/late. Auto Detect gets the grid, Tap First Beat calibrates the song start, Snap to Beat locks chord blocks to the beat like Chordify-style playback.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   _BpmGridEstimate? _estimateBpmGrid({
@@ -1712,6 +2028,14 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
         detectedBeatsPerBar: result.beatsPerBar,
       );
 
+      _applyAnalyzerTimingSync(
+        sourceName: 'Server',
+        firstBeatMs: result.firstBeatMs,
+        beatMs: result.beatMs,
+        barMs: result.barMs,
+        timingConfidence: result.timingConfidence,
+      );
+
       final alignedMarkers = ChordAnalysisAlignmentService.alignSingleAnalyzer(
         markers: result.markers,
         songKey: _analysisKeyGuide,
@@ -1722,7 +2046,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       )..sort((a, b) => a.timeMs.compareTo(b.timeMs));
 
       final markers = await _applyLearningToAnalyzerMarkers(
-        markers: alignedMarkers,
+        markers: _snapMarkerListToCurrentGrid(alignedMarkers),
         sourceName: 'Server',
       );
 
@@ -1791,8 +2115,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       if (!mounted) return;
 
       setState(() {
-        _analysisError =
-            'Cloud analyzer did not finish.\n\n'
+        _analysisError = 'Cloud analyzer did not finish.\n\n'
             'Server health can be ready, but the full /analyze upload/process '
             'can still timeout when the MP3 is large or the connection is slow.\n\n'
             'Current server:\n$_audioAnalyzerBaseUrl\n\n'
@@ -1864,7 +2187,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
       )..sort((a, b) => a.timeMs.compareTo(b.timeMs));
 
       final markers = await _applyLearningToAnalyzerMarkers(
-        markers: alignedMarkers,
+        markers: _snapMarkerListToCurrentGrid(alignedMarkers),
         sourceName: 'Offline',
       );
 
@@ -2568,8 +2891,11 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     required int barIndex,
     required int beatIndex,
   }) {
-    final startMs = (barIndex * _barMs + beatIndex * _beatMs).floor();
-    final endMs = (barIndex * _barMs + (beatIndex + 1) * _beatMs).floor();
+    final startMs =
+        (_gridStartOffsetMs + barIndex * _barMs + beatIndex * _beatMs).floor();
+    final endMs =
+        (_gridStartOffsetMs + barIndex * _barMs + (beatIndex + 1) * _beatMs)
+            .floor();
 
     ChordTimelineMarker? carriedMarker;
 
@@ -2596,8 +2922,11 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     required int barIndex,
     required int beatIndex,
   }) {
-    final startMs = (barIndex * _barMs + beatIndex * _beatMs).floor();
-    final endMs = (barIndex * _barMs + (beatIndex + 1) * _beatMs).floor();
+    final startMs =
+        (_gridStartOffsetMs + barIndex * _barMs + beatIndex * _beatMs).floor();
+    final endMs =
+        (_gridStartOffsetMs + barIndex * _barMs + (beatIndex + 1) * _beatMs)
+            .floor();
 
     for (final marker in _markers) {
       if (marker.timeMs >= startMs && marker.timeMs < endMs) return true;
@@ -2620,7 +2949,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
 
     _lastAutoScroll = now;
 
-    final barIndex = (position.inMilliseconds / _barMs)
+    final barIndex = (_gridPositionMs(position) / _barMs)
         .floor()
         .clamp(0, math.max(0, _totalBars - 1));
 
@@ -2709,7 +3038,8 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     required int barIndex,
     required int beatIndex,
   }) async {
-    final timeMs = (barIndex * _barMs + beatIndex * _beatMs).round();
+    final timeMs =
+        (_gridStartOffsetMs + barIndex * _barMs + beatIndex * _beatMs).round();
 
     final exactMarker = _exactMarkerForCell(
       barIndex: barIndex,
@@ -4400,8 +4730,10 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
                     selected: isCurrentBeat,
                     carried: marker != null && !exactMarker,
                     onTap: () {
-                      final timeMs =
-                          (barIndex * _barMs + beatIndex * _beatMs).round();
+                      final timeMs = (_gridStartOffsetMs +
+                              barIndex * _barMs +
+                              beatIndex * _beatMs)
+                          .round();
 
                       _seekTo(Duration(milliseconds: timeMs));
                     },
@@ -4815,6 +5147,69 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
     );
   }
 
+  Widget _buildTimingSyncCard() {
+    final bpmText = _beatMs <= 0 ? '—' : (60000 / _beatMs).toStringAsFixed(1);
+    final confidenceText =
+        _timingConfidence == null ? 'Draft' : '${_timingConfidence}%';
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: Theme.of(context).colorScheme.primaryContainer,
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.sync_alt,
+            size: 20,
+            color: Theme.of(context).colorScheme.onPrimaryContainer,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Timing Sync',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
+                        color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      ),
+                ),
+                Text(
+                  'First beat ${_format(Duration(milliseconds: _gridStartOffsetMs))} • $bpmText BPM • $confidenceText',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 6),
+          SizedBox(
+            height: 30,
+            child: FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                visualDensity: VisualDensity.compact,
+              ),
+              onPressed: _showTimingSyncSheet,
+              icon: const Icon(Icons.tune, size: 16),
+              label: const Text('Sync'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildLearningMemoryCard() {
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
@@ -5114,6 +5509,7 @@ class _ChordTimelinePlayerScreenState extends State<ChordTimelinePlayerScreen> {
             _buildAutoAnalyzerCard(),
             _buildTimelineBarsRow(),
             _buildBpmAnalysisCard(),
+            _buildTimingSyncCard(),
             _buildLearningMemoryCard(),
             _buildSliderRow(
               icon: Icons.volume_up,

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../core/app_store.dart';
+import '../core/local_audio_match_service.dart';
 import '../core/practice_audio_controller.dart';
 import '../core/premium_controller.dart';
 import '../core/tuner_controller.dart';
@@ -1028,6 +1029,8 @@ class _TimelineToolPanel extends StatefulWidget {
 
 class _TimelineToolPanelState extends State<_TimelineToolPanel> {
   final TextEditingController _search = TextEditingController();
+  final LocalAudioMatchService _audioMatchService =
+      const LocalAudioMatchService();
 
   String _query = '';
 
@@ -1037,6 +1040,26 @@ class _TimelineToolPanelState extends State<_TimelineToolPanel> {
     super.dispose();
   }
 
+  void _openTimeline(BuildContext context, WorshipSong song) {
+    final audioPath = song.audioPath ?? '';
+    if (!_audioMatchService.isStrictAudioFileMatch(song, audioPath)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Audio mismatch blocked for ${song.title}. Reattach the exact MP3/audio file.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ChordTimelinePlayerScreen(song: song),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = context.watch<AppStore>();
@@ -1044,6 +1067,10 @@ class _TimelineToolPanelState extends State<_TimelineToolPanel> {
 
     final songsWithAudio = store.songs.where((song) {
       if (song.audioPath == null || song.audioPath!.isEmpty) {
+        return false;
+      }
+
+      if (!_audioMatchService.isStrictAudioFileMatch(song, song.audioPath!)) {
         return false;
       }
 
@@ -1168,15 +1195,7 @@ class _TimelineToolPanelState extends State<_TimelineToolPanel> {
                             overflow: TextOverflow.ellipsis,
                           ),
                           trailing: const Icon(Icons.chevron_right),
-                          onTap: () {
-                            Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => ChordTimelinePlayerScreen(
-                                  song: song,
-                                ),
-                              ),
-                            );
-                          },
+                          onTap: () => _openTimeline(context, song),
                         ),
                       );
                     },

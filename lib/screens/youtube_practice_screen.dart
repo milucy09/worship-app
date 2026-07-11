@@ -49,7 +49,8 @@ class _YoutubePracticeScreenState extends State<YoutubePracticeScreen> {
     );
 
     if (videoId == null || videoId.isEmpty) {
-      _error = 'Invalid YouTube link. Please use a valid YouTube video URL.';
+      _error =
+          'Invalid YouTube video link. Please use a valid YouTube video URL.';
 
       _controller = YoutubePlayerController.fromVideoId(
         videoId: 'dQw4w9WgXcQ',
@@ -87,7 +88,7 @@ class _YoutubePracticeScreenState extends State<YoutubePracticeScreen> {
     if (_error != null) {
       return Scaffold(
         appBar: AppBar(
-          title: const Text('YouTube Practice'),
+          title: const Text('YouTube Video'),
         ),
         body: Center(
           child: Padding(
@@ -121,7 +122,7 @@ class _YoutubePracticeScreenState extends State<YoutubePracticeScreen> {
                 ),
                 Text(
                   widget.artist.isEmpty
-                      ? 'YouTube practice • Key ${widget.keyName}'
+                      ? 'YouTube video • Key ${widget.keyName}'
                       : '${widget.artist} • Key ${widget.keyName}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,

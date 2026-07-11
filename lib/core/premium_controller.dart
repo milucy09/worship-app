@@ -52,7 +52,7 @@ extension PremiumFeatureInfo on PremiumFeature {
   String get title {
     switch (this) {
       case PremiumFeature.youtubePractice:
-        return 'YouTube Practice';
+        return 'YouTube Video Link';
       case PremiumFeature.videoPractice:
         return 'Video Practice Recording';
       case PremiumFeature.singerKeyFinder:
@@ -73,7 +73,7 @@ extension PremiumFeatureInfo on PremiumFeature {
   String get description {
     switch (this) {
       case PremiumFeature.youtubePractice:
-        return 'Open saved YouTube practice videos inside the song screen.';
+        return 'Save and open YouTube video links inside the song screen.';
       case PremiumFeature.videoPractice:
         return 'Record practice video while reading lyrics and chords.';
       case PremiumFeature.singerKeyFinder:

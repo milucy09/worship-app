@@ -10,6 +10,7 @@ import '../core/chord_transposer.dart';
 import '../core/settings_controller.dart';
 import '../core/song_content_normalizer.dart';
 import '../core/song_key_memory.dart';
+import '../core/youtube_video_link_helper.dart';
 import '../features/worship_guitar_assist/worship_guitar_assist_screen.dart';
 import '../models/song.dart';
 import '../widgets/zoomable_chord_sheet_view.dart';
@@ -331,24 +332,44 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
       youtubeUrl = result.url.trim();
 
       if (result.saveToSong) {
-        final updatedContent = _upsertYoutubeUrl(
-          content: song.content,
+        final cleanLyricsContent = SongContentNormalizer.normalize(
+          YoutubeVideoLinkHelper.removeMetadataLines(song.content),
+          songTitle: song.title,
+          artist: song.artist,
+        );
+
+        final updatedContent = YoutubeVideoLinkHelper.upsert(
+          content: cleanLyricsContent,
           youtubeUrl: youtubeUrl,
         );
 
         final updatedSong = song.copyWith(
-          content: SongContentNormalizer.normalize(updatedContent),
+          content: updatedContent,
+          tags: YoutubeVideoLinkHelper.upsertSongTags(
+            tags: song.tags,
+            youtubeUrl: youtubeUrl,
+          ),
           updatedAt: DateTime.now(),
         );
 
-        await context.read<AppStore>().saveSong(updatedSong);
+        try {
+          await context.read<AppStore>().saveSong(updatedSong);
 
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('YouTube URL saved to this song.'),
-            ),
-          );
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('YouTube Video Link saved to this song.'),
+              ),
+            );
+          }
+        } catch (error) {
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('Could not save YouTube Video Link: $error'),
+              ),
+            );
+          }
         }
       }
     }
@@ -480,13 +501,17 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     final fontSize = _fontSizeFrom(settings);
 
     final normalizedContent = SongContentNormalizer.normalize(song.content);
-    final savedYoutubeUrl = _extractYoutubeUrl(normalizedContent);
-    final lyricsOnlyContent = _removeYoutubeUrlLine(normalizedContent);
+    final savedYoutubeUrl =
+        YoutubeVideoLinkHelper.extractFromSong(song) ??
+            YoutubeVideoLinkHelper.extract(normalizedContent);
+    final lyricsOnlyContent = YoutubeVideoLinkHelper.removeMetadataLines(normalizedContent);
 
-    final displayedContent = ChordTransposer.transposeText(
-      lyricsOnlyContent,
-      fromKey: song.originalKey,
-      toKey: targetKey,
+    final displayedContent = _safeTransposeText(
+      SongContentNormalizer.normalizeUnsupportedEnharmonicChords(
+        lyricsOnlyContent,
+      ),
+      fromKey: _safeMusicKey(song.originalKey),
+      toKey: _safeMusicKey(targetKey),
       preferFlats: settings.preferFlats,
     );
 
@@ -629,8 +654,8 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
       ),
       _toolbarIcon(
         tooltip: savedYoutubeUrl == null
-            ? 'Add YouTube practice'
-            : 'Open YouTube practice',
+            ? 'Add YouTube video link'
+            : 'Open YouTube video',
         icon: savedYoutubeUrl == null
             ? Icons.smart_display_outlined
             : Icons.smart_display,
@@ -1255,6 +1280,10 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         return ZoomableChordSheetView(
           content: displayedContent,
           fontSize: fontSize,
+          minFontSize: _minFontSize,
+          maxFontSize: _maxFontSize,
+          showControls: false,
+          onFontSizeChanged: _setSongFontSize,
           chordColor: settings.chordColor,
         );
 
@@ -1271,6 +1300,10 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
         return ZoomableChordSheetView(
           content: chordsOnlyContent,
           fontSize: fontSize,
+          minFontSize: _minFontSize,
+          maxFontSize: _maxFontSize,
+          showControls: false,
+          onFontSizeChanged: _setSongFontSize,
           chordColor: settings.chordColor,
         );
 
@@ -1657,6 +1690,42 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
     return result.join('\n').trim();
   }
 
+  String _safeTransposeText(
+    String content, {
+    required String fromKey,
+    required String toKey,
+    required bool preferFlats,
+  }) {
+    try {
+      return ChordTransposer.transposeText(
+        content,
+        fromKey: fromKey,
+        toKey: toKey,
+        preferFlats: preferFlats,
+      );
+    } on FormatException {
+      return content;
+    } catch (_) {
+      return content;
+    }
+  }
+
+  String _safeMusicKey(String key) {
+    final clean = key.trim();
+    switch (clean.toUpperCase()) {
+      case 'B#':
+        return 'C';
+      case 'E#':
+        return 'F';
+      case 'CB':
+        return 'B';
+      case 'FB':
+        return 'E';
+      default:
+        return clean.isEmpty ? 'C' : clean;
+    }
+  }
+
   int _safeNoteIndex(String key, List<String> notes) {
     final exactIndex = notes.indexWhere(
       (note) => note.toLowerCase() == key.toLowerCase(),
@@ -1664,7 +1733,14 @@ class _SongDetailScreenState extends State<SongDetailScreen> {
 
     if (exactIndex >= 0) return exactIndex;
 
-    final chromaticIndex = ChordTransposer.noteIndex(key);
+    int chromaticIndex = -1;
+    try {
+      chromaticIndex = ChordTransposer.noteIndex(_safeMusicKey(key));
+    } on FormatException {
+      chromaticIndex = 0;
+    } catch (_) {
+      chromaticIndex = 0;
+    }
 
     if (chromaticIndex >= 0 && chromaticIndex < notes.length) {
       return chromaticIndex;
@@ -1724,6 +1800,15 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
 
     if (url.isEmpty) return;
 
+    if (!YoutubeVideoLinkHelper.isValidYoutubeUrl(url)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please paste a valid YouTube video URL.'),
+        ),
+      );
+      return;
+    }
+
     Navigator.pop(
       context,
       _YoutubeUrlResult(
@@ -1740,7 +1825,7 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
         : '${widget.songTitle} - ${widget.artist}';
 
     return AlertDialog(
-      title: const Text('YouTube Practice Link'),
+      title: const Text('YouTube Video Link'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1755,7 +1840,7 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
             autofocus: true,
             keyboardType: TextInputType.url,
             decoration: const InputDecoration(
-              labelText: 'YouTube URL',
+              labelText: 'YouTube Video URL',
               hintText: 'https://youtube.com/...',
               prefixIcon: Icon(Icons.smart_display_outlined),
             ),
@@ -1770,7 +1855,7 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
                 _saveToSong = value ?? true;
               });
             },
-            title: const Text('Save this link to the song'),
+            title: const Text('Save this video link to the song'),
             controlAffinity: ListTileControlAffinity.leading,
           ),
         ],
@@ -1784,8 +1869,8 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
         ),
         FilledButton.icon(
           onPressed: _submit,
-          icon: const Icon(Icons.open_in_new),
-          label: const Text('Open'),
+          icon: const Icon(Icons.save),
+          label: const Text('Save & Open'),
         ),
       ],
     );

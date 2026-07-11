@@ -10,6 +10,7 @@ import '../core/chord_transposer.dart';
 import '../core/premium_controller.dart';
 import '../core/settings_controller.dart';
 import '../core/song_content_normalizer.dart';
+import '../core/youtube_video_link_helper.dart';
 import '../models/lineup.dart';
 import '../models/song.dart';
 import '../services/team_live_sync_service.dart';
@@ -426,24 +427,44 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
       youtubeUrl = result.url.trim();
 
       if (result.saveToSong) {
-        final updatedContent = _upsertYoutubeUrl(
-          content: song.content,
+        final cleanLyricsContent = SongContentNormalizer.normalize(
+          YoutubeVideoLinkHelper.removeMetadataLines(song.content),
+          songTitle: song.title,
+          artist: song.artist,
+        );
+
+        final updatedContent = YoutubeVideoLinkHelper.upsert(
+          content: cleanLyricsContent,
           youtubeUrl: youtubeUrl,
         );
 
         final updatedSong = song.copyWith(
-          content: SongContentNormalizer.normalize(updatedContent),
+          content: updatedContent,
+          tags: YoutubeVideoLinkHelper.upsertSongTags(
+            tags: song.tags,
+            youtubeUrl: youtubeUrl,
+          ),
           updatedAt: DateTime.now(),
         );
 
-        await context.read<AppStore>().saveSong(updatedSong);
+        try {
+          await context.read<AppStore>().saveSong(updatedSong);
 
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('YouTube URL saved to this song.'),
-            ),
-          );
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('YouTube Video Link saved to this song.'),
+              ),
+            );
+          }
+        } catch (error) {
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('Could not save YouTube Video Link: $error'),
+              ),
+            );
+          }
         }
       }
     }
@@ -507,8 +528,11 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
       song?.content ?? '',
     );
 
-    final savedYoutubeUrl = _extractYoutubeUrl(normalizedContent);
-    final lyricsOnlyContent = _removeYoutubeUrlLine(normalizedContent);
+    final savedYoutubeUrl = song == null
+        ? null
+        : (YoutubeVideoLinkHelper.extractFromSong(song) ??
+            YoutubeVideoLinkHelper.extract(normalizedContent));
+    final lyricsOnlyContent = YoutubeVideoLinkHelper.removeMetadataLines(normalizedContent);
 
     final displayedContent = song == null
         ? ''
@@ -585,8 +609,8 @@ class _LiveLineupPlayerScreenState extends State<LiveLineupPlayerScreen> {
                 ),
                 IconButton(
                   tooltip: savedYoutubeUrl == null
-                      ? 'Add YouTube practice'
-                      : 'Open YouTube practice',
+                      ? 'Add YouTube video link'
+                      : 'Open YouTube video',
                   onPressed: song == null
                       ? null
                       : () async {
@@ -1793,6 +1817,15 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
       return;
     }
 
+    if (!YoutubeVideoLinkHelper.isValidYoutubeUrl(value)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please paste a valid YouTube video URL.'),
+        ),
+      );
+      return;
+    }
+
     Navigator.pop(
       context,
       _YoutubeUrlResult(
@@ -1811,7 +1844,7 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
     ].join(' ');
 
     return AlertDialog(
-      title: const Text('YouTube Practice Video'),
+      title: const Text('YouTube Video Link'),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1823,7 +1856,7 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
               textInputAction: TextInputAction.go,
               onSubmitted: (_) => _open(),
               decoration: const InputDecoration(
-                labelText: 'YouTube URL',
+                labelText: 'YouTube Video URL',
                 hintText: 'https://www.youtube.com/watch?v=...',
                 prefixIcon: Icon(Icons.smart_display_outlined),
               ),
@@ -1837,9 +1870,9 @@ class _YoutubeUrlDialogState extends State<_YoutubeUrlDialog> {
                   _saveToSong = value ?? true;
                 });
               },
-              title: const Text('Save URL to this song'),
+              title: const Text('Save video link to this song'),
               subtitle: const Text(
-                'Next time, the YouTube button will open directly.',
+                'Next time, the YouTube button will open this saved video directly.',
               ),
             ),
             const SizedBox(height: 4),

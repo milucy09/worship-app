@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 
 from services.audio_analyzer_v2 import analyze_audio_file, build_fallback_result
 
-APP_VERSION = "4.3.0-phase4h-accuracy-tuned"
+APP_VERSION = "4.4.0-phase4u-chordify-style-timing-sync"
 
 app = FastAPI(
     title="Worship Team Chords - Audio Analyzer V2",
@@ -21,7 +21,7 @@ app = FastAPI(
     description=(
         "Online/server analyzer for chord timeline. "
         "This Render-safe build avoids heavy librosa processing and returns "
-        "a draft fallback timeline instead of crashing with HTTP 500/502."
+        "a draft fallback timeline with timing-sync metadata instead of crashing with HTTP 500/502."
     ),
 )
 
@@ -40,7 +40,7 @@ def root() -> dict:
         "ok": True,
         "service": "Worship Team Chords Audio Analyzer V2",
         "version": APP_VERSION,
-        "mode": "phase4h_accuracy_tuned",
+        "mode": "phase4u_chordify_style_timing_sync",
         "endpoints": ["/health", "/analyze", "/analyze-audio", "/v1/analyze"],
     }
 
@@ -51,7 +51,7 @@ def health() -> dict:
         "ok": True,
         "service": "audio-analyzer-v2",
         "version": APP_VERSION,
-        "mode": "phase4h_accuracy_tuned",
+        "mode": "phase4u_chordify_style_timing_sync",
     }
 
 

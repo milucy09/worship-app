@@ -60,9 +60,16 @@ class ChordTimelineStore {
         if (decoded['bpm'] != null) 'bpm': decoded['bpm'],
         if (decoded['timeSignature'] != null)
           'timeSignature': decoded['timeSignature'],
-        if (decoded['detectedKey'] != null) 'detectedKey': decoded['detectedKey'],
+        if (decoded['detectedKey'] != null)
+          'detectedKey': decoded['detectedKey'],
         if (decoded['targetBars'] != null) 'targetBars': decoded['targetBars'],
         if (decoded['durationMs'] != null) 'durationMs': decoded['durationMs'],
+        if (decoded['gridStartOffsetMs'] != null)
+          'gridStartOffsetMs': decoded['gridStartOffsetMs'],
+        if (decoded['beatMs'] != null) 'beatMs': decoded['beatMs'],
+        if (decoded['barMs'] != null) 'barMs': decoded['barMs'],
+        if (decoded['timingConfidence'] != null)
+          'timingConfidence': decoded['timingConfidence'],
       };
     } catch (_) {
       return null;
@@ -77,18 +84,20 @@ class ChordTimelineStore {
     String? detectedKey,
     int? targetBars,
     int? durationMs,
+    int? gridStartOffsetMs,
+    double? beatMs,
+    double? barMs,
+    int? timingConfidence,
   }) async {
     final key = _storageKey(songUid);
 
     if (key == null) return;
 
-    final sorted = markers
-        .where((marker) => marker.chord.trim().isNotEmpty)
-        .map((marker) {
-          return marker.copyWith(continued: false);
-        })
-        .toList()
-      ..sort((left, right) => left.timeMs.compareTo(right.timeMs));
+    final sorted =
+        markers.where((marker) => marker.chord.trim().isNotEmpty).map((marker) {
+      return marker.copyWith(continued: false);
+    }).toList()
+          ..sort((left, right) => left.timeMs.compareTo(right.timeMs));
 
     final metadata = <String, Object?>{
       if (bpm != null) 'bpm': bpm,
@@ -98,6 +107,11 @@ class ChordTimelineStore {
         'detectedKey': detectedKey.trim(),
       if (targetBars != null) 'targetBars': targetBars,
       if (durationMs != null && durationMs > 0) 'durationMs': durationMs,
+      if (gridStartOffsetMs != null && gridStartOffsetMs >= 0)
+        'gridStartOffsetMs': gridStartOffsetMs,
+      if (beatMs != null && beatMs > 0) 'beatMs': beatMs,
+      if (barMs != null && barMs > 0) 'barMs': barMs,
+      if (timingConfidence != null) 'timingConfidence': timingConfidence,
     };
 
     final payload = <String, Object?>{

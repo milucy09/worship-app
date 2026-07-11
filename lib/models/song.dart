@@ -56,6 +56,43 @@ class WorshipSong {
     );
   }
 
+  static String _safeString(Object? value, String fallback) {
+    final text = value?.toString().trim() ?? '';
+    return text.isEmpty ? fallback : text;
+  }
+
+  static int _safeInt(Object? value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    return int.tryParse(value?.toString() ?? '') ?? 0;
+  }
+
+  static String? _safeNullableString(Object? value) {
+    final text = value?.toString().trim() ?? '';
+    return text.isEmpty ? null : text;
+  }
+
+  static List<String> _safeTags(Object? raw) {
+    try {
+      if (raw is List) {
+        return raw
+            .map((item) => item.toString().trim())
+            .where((item) => item.isNotEmpty)
+            .toList();
+      }
+      final decoded = jsonDecode(raw?.toString() ?? '[]');
+      if (decoded is List) {
+        return decoded
+            .map((item) => item.toString().trim())
+            .where((item) => item.isNotEmpty)
+            .toList();
+      }
+    } catch (_) {
+      // Ignore corrupt tags and keep the song loadable.
+    }
+    return const <String>[];
+  }
+
   Map<String, Object?> toDbMap() => {
         'uid': uid,
         'title': title,
@@ -71,22 +108,24 @@ class WorshipSong {
       };
 
   factory WorshipSong.fromDbMap(Map<String, Object?> map) {
+    final now = DateTime.now();
+    final uid = _safeString(
+      map['uid'],
+      'safe_${now.microsecondsSinceEpoch}',
+    );
+
     return WorshipSong(
-      uid: map['uid']! as String,
-      title: map['title']! as String,
-      artist: (map['artist'] as String?) ?? '',
-      originalKey: (map['original_key'] as String?) ?? 'C',
-      bpm: (map['bpm'] as int?) ?? 0,
-      timeSignature: (map['time_signature'] as String?) ?? '',
-      content: (map['content'] as String?) ?? '',
-      tags: List<String>.from(
-        jsonDecode((map['tags_json'] as String?) ?? '[]') as List<dynamic>,
-      ),
-      audioPath: map['audio_path'] as String?,
-      createdAt: DateTime.tryParse((map['created_at'] as String?) ?? '') ??
-          DateTime.now(),
-      updatedAt: DateTime.tryParse((map['updated_at'] as String?) ?? '') ??
-          DateTime.now(),
+      uid: uid,
+      title: _safeString(map['title'], 'Untitled Song'),
+      artist: _safeString(map['artist'], ''),
+      originalKey: _safeString(map['original_key'], 'C'),
+      bpm: _safeInt(map['bpm']),
+      timeSignature: _safeString(map['time_signature'], ''),
+      content: _safeString(map['content'], ''),
+      tags: _safeTags(map['tags_json']),
+      audioPath: _safeNullableString(map['audio_path']),
+      createdAt: DateTime.tryParse(map['created_at']?.toString() ?? '') ?? now,
+      updatedAt: DateTime.tryParse(map['updated_at']?.toString() ?? '') ?? now,
     );
   }
 
@@ -105,20 +144,19 @@ class WorshipSong {
       };
 
   factory WorshipSong.fromJson(Map<String, dynamic> json) {
+    final now = DateTime.now();
     return WorshipSong(
-      uid: json['uid'] as String,
-      title: (json['title'] as String?) ?? 'Untitled Song',
-      artist: (json['artist'] as String?) ?? '',
-      originalKey: (json['originalKey'] as String?) ?? 'C',
-      bpm: (json['bpm'] as num?)?.toInt() ?? 0,
-      timeSignature: (json['timeSignature'] as String?) ?? '',
-      content: (json['content'] as String?) ?? '',
-      tags: List<String>.from((json['tags'] as List<dynamic>?) ?? const []),
-      audioPath: json['audioPath'] as String?,
-      createdAt: DateTime.tryParse((json['createdAt'] as String?) ?? '') ??
-          DateTime.now(),
-      updatedAt: DateTime.tryParse((json['updatedAt'] as String?) ?? '') ??
-          DateTime.now(),
+      uid: _safeString(json['uid'], 'safe_${now.microsecondsSinceEpoch}'),
+      title: _safeString(json['title'], 'Untitled Song'),
+      artist: _safeString(json['artist'], ''),
+      originalKey: _safeString(json['originalKey'], 'C'),
+      bpm: _safeInt(json['bpm']),
+      timeSignature: _safeString(json['timeSignature'], ''),
+      content: _safeString(json['content'], ''),
+      tags: _safeTags(json['tags']),
+      audioPath: _safeNullableString(json['audioPath']),
+      createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ?? now,
+      updatedAt: DateTime.tryParse(json['updatedAt']?.toString() ?? '') ?? now,
     );
   }
 }

@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'device_compatibility_service.dart';
+
 class SettingsController extends ChangeNotifier {
   SettingsController({
     bool autoLoad = true,
@@ -16,6 +18,7 @@ class SettingsController extends ChangeNotifier {
   static const String _fontSizeKey = 'fontSize';
   static const String _chordColorKey = 'chordColor';
   static const String _preferFlatsKey = 'preferFlats';
+  static const String _lowResourceModeKey = 'lowResourceMode';
 
   static const double minimumFontSize = 8.0;
   static const double maximumFontSize = 34.0;
@@ -29,6 +32,8 @@ class SettingsController extends ChangeNotifier {
   double _fontSize = defaultFontSize;
   Color _chordColor = defaultChordColor;
   bool _preferFlats = false;
+  bool _lowResourceMode = DeviceCompatibilityService.detectStartupProfile()
+      .lowResourceModeRecommended;
   bool _isLoaded = false;
 
   Future<void>? _loadFuture;
@@ -41,14 +46,18 @@ class SettingsController extends ChangeNotifier {
 
   bool get preferFlats => _preferFlats;
 
+  bool get lowResourceMode => _lowResourceMode;
+
   bool get isLoaded => _isLoaded;
 
-  Future<void> loadSettings() {
-    return _loadFuture ??= _loadSettingsInternal();
+  Future<void> loadSettings({bool? recommendedLowResourceMode}) {
+    return _loadFuture ??= _loadSettingsInternal(
+      recommendedLowResourceMode: recommendedLowResourceMode,
+    );
   }
 
-  Future<void> initialize() {
-    return loadSettings();
+  Future<void> initialize({bool? recommendedLowResourceMode}) {
+    return loadSettings(recommendedLowResourceMode: recommendedLowResourceMode);
   }
 
   // Compatibility alias in case main.dart uses settings.load().
@@ -56,7 +65,7 @@ class SettingsController extends ChangeNotifier {
     return loadSettings();
   }
 
-  Future<void> _loadSettingsInternal() async {
+  Future<void> _loadSettingsInternal({bool? recommendedLowResourceMode}) async {
     try {
       final SharedPreferences preferences =
           await SharedPreferences.getInstance();
@@ -79,6 +88,11 @@ class SettingsController extends ChangeNotifier {
       _chordColor = savedColor == null ? defaultChordColor : Color(savedColor);
 
       _preferFlats = preferences.getBool(_preferFlatsKey) ?? false;
+
+      _lowResourceMode = preferences.getBool(_lowResourceModeKey) ??
+          recommendedLowResourceMode ??
+          DeviceCompatibilityService.detectStartupProfile()
+              .lowResourceModeRecommended;
     } catch (error) {
       debugPrint(
         'Unable to load app settings: $error',
@@ -88,6 +102,9 @@ class SettingsController extends ChangeNotifier {
       _fontSize = defaultFontSize;
       _chordColor = defaultChordColor;
       _preferFlats = false;
+      _lowResourceMode = recommendedLowResourceMode ??
+          DeviceCompatibilityService.detectStartupProfile()
+              .lowResourceModeRecommended;
     } finally {
       _isLoaded = true;
       notifyListeners();
@@ -153,11 +170,24 @@ class SettingsController extends ChangeNotifier {
     unawaited(_savePreferFlats(value));
   }
 
+  void setLowResourceMode(bool value) {
+    if (_lowResourceMode == value) {
+      return;
+    }
+
+    _lowResourceMode = value;
+    notifyListeners();
+
+    unawaited(_saveLowResourceMode(value));
+  }
+
   Future<void> resetSettings() async {
     _themeMode = ThemeMode.system;
     _fontSize = defaultFontSize;
     _chordColor = defaultChordColor;
     _preferFlats = false;
+    _lowResourceMode = DeviceCompatibilityService.detectStartupProfile()
+        .lowResourceModeRecommended;
 
     notifyListeners();
 
@@ -168,6 +198,7 @@ class SettingsController extends ChangeNotifier {
       preferences.remove(_fontSizeKey),
       preferences.remove(_chordColorKey),
       preferences.remove(_preferFlatsKey),
+      preferences.remove(_lowResourceModeKey),
     ]);
   }
 
@@ -239,6 +270,24 @@ class SettingsController extends ChangeNotifier {
     } catch (error) {
       debugPrint(
         'Unable to save chord notation: $error',
+      );
+    }
+  }
+
+  Future<void> _saveLowResourceMode(
+    bool value,
+  ) async {
+    try {
+      final SharedPreferences preferences =
+          await SharedPreferences.getInstance();
+
+      await preferences.setBool(
+        _lowResourceModeKey,
+        value,
+      );
+    } catch (error) {
+      debugPrint(
+        'Unable to save Lite Mode setting: $error',
       );
     }
   }

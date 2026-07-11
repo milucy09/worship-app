@@ -7,6 +7,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../models/song.dart';
 import 'song_content_normalizer.dart';
+import 'worship_song_quality_service.dart';
 
 class GuitarSongsImportItem {
   GuitarSongsImportItem({
@@ -49,7 +50,8 @@ class GuitarSongsScanResult {
 }
 
 class GuitarSongsImportService {
-  static const int _scanBatchSize = 500;
+  static const int _scanBatchSize = 35;
+  static const int _retainedPreviewLimit = 900;
 
   static const XTypeGroup _gs3TypeGroup = XTypeGroup(
     label: 'Guitar Songs backup',
@@ -81,6 +83,7 @@ class GuitarSongsImportService {
 
   Future<GuitarSongsScanResult?> pickAndScan({
     void Function(int scanned, int total)? onProgress,
+    bool Function()? shouldCancel,
   }) async {
     final XFile? selectedFile = await openFile(
       acceptedTypeGroups: const <XTypeGroup>[
@@ -102,6 +105,7 @@ class GuitarSongsImportService {
       selectedFile.path,
       fileName: selectedFile.name,
       onProgress: onProgress,
+      shouldCancel: shouldCancel,
     );
   }
 
@@ -109,6 +113,7 @@ class GuitarSongsImportService {
     String gs3Path, {
     required String fileName,
     void Function(int scanned, int total)? onProgress,
+    bool Function()? shouldCancel,
   }) async {
     final sourceFile = File(gs3Path);
 
@@ -146,6 +151,9 @@ class GuitarSongsImportService {
       var scanned = 0;
 
       while (offset < totalSongs) {
+        if (shouldCancel?.call() == true) {
+          break;
+        }
         final rows = await database.rawQuery(
           '''
           SELECT
@@ -203,12 +211,27 @@ class GuitarSongsImportService {
           break;
         }
 
-        for (final row in rows) {
-          final item = _convertRow(row);
+        for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+          if (shouldCancel?.call() == true) {
+            break;
+          }
+
+          final item = _convertRow(rows[rowIndex]);
 
           // Keep only likely worship matches.
           if (item != null) {
             items.add(item);
+          }
+
+          // Keep memory stable on low-RAM Android phones. The full .gs3 file is
+          // still scanned, but the preview keeps the strongest matches only.
+          if (items.length > _retainedPreviewLimit + 120) {
+            _trimPreviewItems(items);
+          }
+
+          // Keep the UI responsive on phones when backups contain 60k+ songs.
+          if (rowIndex % 10 == 0) {
+            await Future<void>.delayed(Duration.zero);
           }
         }
 
@@ -219,7 +242,17 @@ class GuitarSongsImportService {
           scanned.clamp(0, totalSongs),
           totalSongs,
         );
+
+        if (shouldCancel?.call() == true) {
+          break;
+        }
+
+        // Yield between batches to keep Android/iOS responsive when a backup
+        // contains tens of thousands of songs.
+        await Future<void>.delayed(const Duration(milliseconds: 3));
       }
+
+      _trimPreviewItems(items);
 
       items.sort((a, b) {
         final scoreComparison = b.score.compareTo(a.score);
@@ -249,6 +282,20 @@ class GuitarSongsImportService {
         // Temporary file cleanup failure is not fatal.
       }
     }
+  }
+
+  void _trimPreviewItems(List<GuitarSongsImportItem> items) {
+    if (items.length <= _retainedPreviewLimit) {
+      return;
+    }
+
+    items.sort((a, b) {
+      final scoreComparison = b.score.compareTo(a.score);
+      if (scoreComparison != 0) return scoreComparison;
+      return a.song.title.toLowerCase().compareTo(b.song.title.toLowerCase());
+    });
+
+    items.removeRange(_retainedPreviewLimit, items.length);
   }
 
   GuitarSongsImportItem? _convertRow(
@@ -301,8 +348,8 @@ class GuitarSongsImportService {
       title: title,
       artist: artist,
       originalKey: originalKey,
-      bpm: 72,
-      timeSignature: '4/4',
+      bpm: 0,
+      timeSignature: '',
       content: content,
       tags: tags,
       audioPath: null,
@@ -519,36 +566,44 @@ class GuitarSongsImportService {
     var score = 0;
     final reasons = <String>[];
 
-    const knownArtists = <String>[
-      'hillsong',
-      'elevation worship',
-      'bethel music',
-      'jesus culture',
-      'victory worship',
-      'musikatha',
-      'papuri',
-      'planetshakers',
-      'don moen',
-      'chris tomlin',
-      'matt redman',
-      'kari jobe',
-      'phil wickham',
-      'passion',
-      'feast worship',
-      'hope filipino worship',
-      'every nation music',
-      'gateway worship',
-      'new life worship',
-      'city harvest church',
-    ];
+    final seed = WorshipSongQualityService.artistSeedFor(artist);
+    if (seed != null) {
+      score += 10;
+      reasons.add(
+        'Known worship artist/ministry: ${seed.name}',
+      );
+    } else {
+      const knownArtists = <String>[
+        'hillsong',
+        'elevation worship',
+        'bethel music',
+        'jesus culture',
+        'victory worship',
+        'musikatha',
+        'papuri',
+        'planetshakers',
+        'don moen',
+        'chris tomlin',
+        'matt redman',
+        'kari jobe',
+        'phil wickham',
+        'passion',
+        'feast worship',
+        'hope filipino worship',
+        'every nation music',
+        'gateway worship',
+        'new life worship',
+        'city harvest church',
+      ];
 
-    for (final knownArtist in knownArtists) {
-      if (normalizedArtist.contains(knownArtist)) {
-        score += 10;
-        reasons.add(
-          'Known worship artist: $knownArtist',
-        );
-        break;
+      for (final knownArtist in knownArtists) {
+        if (normalizedArtist.contains(knownArtist)) {
+          score += 10;
+          reasons.add(
+            'Known worship artist: $knownArtist',
+          );
+          break;
+        }
       }
     }
 

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:permission_handler/permission_handler.dart';
 
@@ -20,6 +19,21 @@ class LocalAudioMatchService {
     '.opus',
   };
 
+  /// Strict validator used by Auto Attach and Chord Timeline.
+  ///
+  /// It intentionally rejects partial first-word matches. Example:
+  /// Song title: "Beautiful" and file: "Beautiful Saviour - Hillsong.mp3"
+  /// will be rejected because the full title segment is not exactly Beautiful.
+  bool isStrictAudioFileMatch(WorshipSong song, String path) {
+    if (path.trim().isEmpty) return false;
+    final score = _scoreFileName(
+      fileName: _baseName(path),
+      title: song.title,
+      artist: song.artist,
+    );
+    return score >= 0.90;
+  }
+
   Future<List<LocalAudioMatch>> findMatchesForSong(
     WorshipSong song, {
     int limit = 8,
@@ -38,9 +52,9 @@ class LocalAudioMatchService {
       if (!await root.exists()) continue;
       await for (final file in _walkAudioFiles(root)) {
         files.add(file);
-        if (files.length >= 1600) break;
+        if (files.length >= 2000) break;
       }
-      if (files.length >= 1600) break;
+      if (files.length >= 2000) break;
     }
 
     final matches = <LocalAudioMatch>[];
@@ -54,7 +68,8 @@ class LocalAudioMatchService {
         artist: artist,
       );
 
-      if (score < 0.42) continue;
+      // Strict mode: do not show first-word or loose fuzzy matches.
+      if (score < 0.90) continue;
 
       matches.add(
         LocalAudioMatch(
@@ -81,7 +96,9 @@ class LocalAudioMatchService {
     final matches = await findMatchesForSong(song, limit: 1);
     if (matches.isEmpty) return null;
     final match = matches.first;
-    if (!match.isPossibleMatch) return null;
+
+    // Auto attach must be near-certain.
+    if (match.score < 0.94) return null;
     return match;
   }
 
@@ -151,7 +168,7 @@ class LocalAudioMatchService {
     final queue = <Directory>[root];
     var visited = 0;
 
-    while (queue.isNotEmpty && visited < 280) {
+    while (queue.isNotEmpty && visited < 320) {
       final current = queue.removeAt(0);
       visited++;
 
@@ -201,114 +218,174 @@ class LocalAudioMatchService {
     required String title,
     required String artist,
   }) {
-    final nameNoExt = _removeExtension(fileName);
-    final nameTokens = _tokens(nameNoExt);
-    final titleTokens = _tokens(title);
-    final artistTokens = _tokens(artist);
+    final match = _strictAudioNameMatch(
+      fileName: fileName,
+      title: title,
+      artist: artist,
+    );
 
-    if (titleTokens.isEmpty) return 0;
+    if (!match.titleMatches) return 0.0;
 
-    final titleCoverage = _coverage(titleTokens, nameTokens);
-    final nameCoverage = _coverage(nameTokens, {...titleTokens, ...artistTokens});
-    final artistBonus = artistTokens.isEmpty ? 0.0 : _coverage(artistTokens, nameTokens) * 0.14;
-    final compactTitle = _compact(title);
-    final compactName = _compact(nameNoExt);
-    final containsBonus = compactTitle.isNotEmpty && compactName.contains(compactTitle) ? 0.18 : 0.0;
-    final editBonus = 0.16 * (1.0 - _normalizedEditDistance(compactTitle, compactName));
+    final artistName = _normalizeWords(artist);
+    if (artistName.isEmpty) {
+      return match.hasExtraWords ? 0.92 : 0.96;
+    }
 
-    final score = titleCoverage * 0.56 +
-        nameCoverage * 0.14 +
-        artistBonus +
-        containsBonus +
-        editBonus;
+    if (match.artistMatches) return 1.0;
 
-    return score.clamp(0.0, 1.0).toDouble();
+    // Exact song title with no artist in filename is still acceptable for manual
+    // attach, but not preferred over title+artist matches.
+    if (!match.hasCandidateArtistInfo && !match.hasExtraWords) return 0.94;
+
+    // If the file has another artist/ministry text and it does not match the
+    // song artist, reject it. This prevents wrong attachments.
+    return 0.0;
+  }
+
+  _StrictAudioNameMatch _strictAudioNameMatch({
+    required String fileName,
+    required String title,
+    required String artist,
+  }) {
+    final base = _removeExtension(fileName);
+    final normalizedTitle = _normalizeWords(title);
+    final normalizedArtist = _normalizeWords(artist);
+    final normalizedBase = _normalizeWords(base);
+
+    if (normalizedTitle.isEmpty || normalizedBase.isEmpty) {
+      return const _StrictAudioNameMatch();
+    }
+
+    if (normalizedBase == normalizedTitle) {
+      return const _StrictAudioNameMatch(
+        titleMatches: true,
+      );
+    }
+
+    if (normalizedArtist.isNotEmpty) {
+      if (normalizedBase == '$normalizedTitle $normalizedArtist') {
+        return const _StrictAudioNameMatch(
+          titleMatches: true,
+          artistMatches: true,
+          hasCandidateArtistInfo: true,
+        );
+      }
+      if (normalizedBase == '$normalizedArtist $normalizedTitle') {
+        return const _StrictAudioNameMatch(
+          titleMatches: true,
+          artistMatches: true,
+          hasCandidateArtistInfo: true,
+        );
+      }
+    }
+
+    final segments = _splitTitleArtistSegments(base);
+    final normalizedSegments = segments
+        .map(_normalizeWords)
+        .where((segment) => segment.isNotEmpty)
+        .toList();
+
+    if (normalizedSegments.isEmpty) {
+      return const _StrictAudioNameMatch();
+    }
+
+    if (normalizedSegments.first == normalizedTitle) {
+      final rest = normalizedSegments.skip(1).join(' ').trim();
+      return _StrictAudioNameMatch(
+        titleMatches: true,
+        artistMatches: normalizedArtist.isNotEmpty &&
+            rest.isNotEmpty &&
+            _artistSegmentMatches(rest, normalizedArtist),
+        hasCandidateArtistInfo: rest.isNotEmpty,
+        hasExtraWords: rest.isNotEmpty,
+      );
+    }
+
+    if (normalizedArtist.isNotEmpty && normalizedSegments.length >= 2) {
+      final firstLooksLikeArtist = _artistSegmentMatches(
+        normalizedSegments.first,
+        normalizedArtist,
+      );
+      final secondLooksLikeTitle = normalizedSegments[1] == normalizedTitle;
+
+      if (firstLooksLikeArtist && secondLooksLikeTitle) {
+        return const _StrictAudioNameMatch(
+          titleMatches: true,
+          artistMatches: true,
+          hasCandidateArtistInfo: true,
+          hasExtraWords: true,
+        );
+      }
+    }
+
+    return const _StrictAudioNameMatch();
+  }
+
+  bool _artistSegmentMatches(String candidate, String artist) {
+    if (candidate == artist) return true;
+    final candidateTokens =
+        candidate.split(' ').where((item) => item.isNotEmpty).toSet();
+    final artistTokens =
+        artist.split(' ').where((item) => item.isNotEmpty).toSet();
+    if (artistTokens.isEmpty) return false;
+    var hits = 0;
+    for (final token in artistTokens) {
+      if (candidateTokens.contains(token)) hits++;
+    }
+    return hits / artistTokens.length >= 0.75;
+  }
+
+  List<String> _splitTitleArtistSegments(String base) {
+    return base
+        .split(RegExp(r'\s+[-–—]\s+|\s+\|\s+|\s+by\s+', caseSensitive: false))
+        .map((item) => item.trim())
+        .where((item) => item.isNotEmpty)
+        .toList();
   }
 
   String _reasonForScore(double score) {
-    if (score >= 0.88) return 'Very strong title match';
-    if (score >= 0.76) return 'Strong title match';
-    if (score >= 0.60) return 'Possible title match';
-    return 'Weak possible match';
+    if (score >= 0.99) return 'Exact full title and artist/ministry match';
+    if (score >= 0.94) return 'Exact full title match';
+    if (score >= 0.90) return 'Exact title match, please confirm';
+    return 'Rejected loose match';
   }
 
-  Set<String> _tokens(String value) {
-    final normalized = value
-        .toLowerCase()
-        .replaceAll(RegExp(r'\([^)]*\)|\[[^\]]*\]'), ' ')
+  String _normalizeWords(String value) {
+    var working = value.toLowerCase();
+
+    // Keep contents inside parentheses/brackets, but remove the symbols.
+    working = working
+        .replaceAll('&', ' and ')
+        .replaceAll(RegExp(r'[\[\](){}]'), ' ')
+        .replaceAllMapped(
+          RegExp(r'(\d),(\d)'),
+          (match) => '${match.group(1)}${match.group(2)}',
+        )
         .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
         .trim();
 
-    if (normalized.isEmpty) return <String>{};
+    if (working.isEmpty) return '';
 
-    const stop = <String>{
-      'the',
-      'a',
-      'an',
-      'and',
-      'or',
-      'of',
+    const noisyTokens = <String>{
       'official',
       'audio',
       'lyrics',
       'lyric',
       'video',
-      'live',
       'mp3',
-      'music',
-      'worship',
+      'hq',
+      'hd',
       'remastered',
+      'cover',
     };
 
-    return normalized
+    final tokens = working
         .split(RegExp(r'\s+'))
-        .where((token) => token.length > 1)
-        .where((token) => !stop.contains(token))
-        .toSet();
-  }
+        .where((token) => token.isNotEmpty)
+        .where((token) => !noisyTokens.contains(token))
+        .toList();
 
-  double _coverage(Set<String> requiredTokens, Set<String> candidateTokens) {
-    if (requiredTokens.isEmpty) return 0;
-    var hits = 0;
-    for (final token in requiredTokens) {
-      if (candidateTokens.contains(token)) hits++;
-    }
-    return hits / requiredTokens.length;
-  }
-
-  String _compact(String value) {
-    return value
-        .toLowerCase()
-        .replaceAll(RegExp(r'\([^)]*\)|\[[^\]]*\]'), '')
-        .replaceAll(RegExp(r'[^a-z0-9]+'), '');
-  }
-
-  double _normalizedEditDistance(String a, String b) {
-    if (a.isEmpty || b.isEmpty) return 1.0;
-    final longer = math.max(a.length, b.length);
-    if (longer == 0) return 0.0;
-    return _levenshtein(a, b) / longer;
-  }
-
-  int _levenshtein(String a, String b) {
-    final rows = a.length + 1;
-    final cols = b.length + 1;
-    final dp = List.generate(rows, (_) => List<int>.filled(cols, 0));
-
-    for (var i = 0; i < rows; i++) dp[i][0] = i;
-    for (var j = 0; j < cols; j++) dp[0][j] = j;
-
-    for (var i = 1; i < rows; i++) {
-      for (var j = 1; j < cols; j++) {
-        final cost = a[i - 1] == b[j - 1] ? 0 : 1;
-        dp[i][j] = math.min(
-          math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1),
-          dp[i - 1][j - 1] + cost,
-        );
-      }
-    }
-
-    return dp[a.length][b.length];
+    return tokens.join(' ');
   }
 
   String _removeExtension(String fileName) {
@@ -323,4 +400,18 @@ class LocalAudioMatchService {
     if (index < 0) return normalized;
     return normalized.substring(index + 1);
   }
+}
+
+class _StrictAudioNameMatch {
+  const _StrictAudioNameMatch({
+    this.titleMatches = false,
+    this.artistMatches = false,
+    this.hasCandidateArtistInfo = false,
+    this.hasExtraWords = false,
+  });
+
+  final bool titleMatches;
+  final bool artistMatches;
+  final bool hasCandidateArtistInfo;
+  final bool hasExtraWords;
 }

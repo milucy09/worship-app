@@ -113,6 +113,15 @@ def analyze_audio_file(
     )
     beats_per_bar = detected_beats_per_bar
 
+    first_beat_sec, timing_confidence = _estimate_timing_sync_numpy(
+        audio=audio,
+        sample_rate=sample_rate,
+        bpm=bpm,
+        beats_per_bar=beats_per_bar,
+    )
+    beat_duration_sec = 60.0 / max(1.0, bpm)
+    bar_duration_sec = beat_duration_sec * max(1, beats_per_bar)
+
     events = _analyze_bar_chords_numpy(
         audio=audio,
         sample_rate=sample_rate,
@@ -122,6 +131,7 @@ def analyze_audio_file(
         beats_per_bar=beats_per_bar,
         worship_clean_mode=worship_clean_mode,
         high_confidence=high_confidence,
+        grid_start_sec=first_beat_sec,
     )
 
     if not events:
@@ -132,6 +142,7 @@ def analyze_audio_file(
             beats_per_bar=beats_per_bar,
             source="Server Phase4H Fallback",
             confidence=64,
+            grid_start_sec=first_beat_sec,
         )
 
     events = _smooth_low_confidence(events, key_hint=key)
@@ -160,6 +171,11 @@ def analyze_audio_file(
         "beatsPerBar": beats_per_bar,
         "detectedBeatsPerBar": beats_per_bar,
         "detectedTimeSignature": f"{beats_per_bar}/4",
+        "firstBeatMs": int(round(first_beat_sec * 1000.0)),
+        "gridStartMs": int(round(first_beat_sec * 1000.0)),
+        "beatMs": round(beat_duration_sec * 1000.0, 2),
+        "barMs": round(bar_duration_sec * 1000.0, 2),
+        "timingConfidence": int(round(timing_confidence * 100.0)),
         "meterConfidence": int(round(meter_confidence * 100.0)),
         "highConfidence": high_confidence,
         "markers": markers,
@@ -226,6 +242,11 @@ def build_fallback_result(
         "beatsPerBar": beats_per_bar,
         "detectedBeatsPerBar": beats_per_bar,
         "detectedTimeSignature": f"{beats_per_bar}/4",
+        "firstBeatMs": 0,
+        "gridStartMs": 0,
+        "beatMs": round((60.0 / max(1.0, bpm)) * 1000.0, 2),
+        "barMs": round((60.0 / max(1.0, bpm)) * beats_per_bar * 1000.0, 2),
+        "timingConfidence": 45,
         "meterConfidence": 50,
         "highConfidence": high_confidence,
         "markers": markers,
@@ -440,6 +461,82 @@ def _estimate_meter_numpy(
     return int(chosen), confidence
 
 
+
+def _estimate_timing_sync_numpy(
+    audio: np.ndarray,
+    sample_rate: int,
+    bpm: float,
+    beats_per_bar: int,
+) -> tuple[float, float]:
+    """Return first beat/downbeat offset in seconds and confidence 0..1.
+
+    This is a lightweight Chordify-style timing map helper. It does not copy
+    Chordify. It uses a simple RMS/onset envelope and the detected BPM to find
+    the first strong beat near the start of the song, then Flutter snaps chord
+    blocks to this grid.
+    """
+    if audio.size == 0 or sample_rate <= 0 or bpm <= 0:
+        return 0.0, 0.45
+
+    y = np.asarray(audio, dtype=np.float64)
+    if y.size < sample_rate:
+        return 0.0, 0.45
+
+    hop = max(256, int(sample_rate * 0.025))
+    frame = max(hop * 2, int(sample_rate * 0.070))
+    limit = min(y.size, int(sample_rate * 12.0))
+    env: list[float] = []
+    times: list[float] = []
+
+    previous = 0.0
+    for start in range(0, max(1, limit - frame), hop):
+        seg = y[start:start + frame]
+        energy = float(np.sqrt(np.mean(seg * seg)) + 1e-9)
+        onset = max(0.0, energy - previous)
+        previous = energy
+        env.append(onset)
+        times.append(start / float(sample_rate))
+
+    if len(env) < 8:
+        return 0.0, 0.45
+
+    arr = np.asarray(env, dtype=np.float64)
+    arr = _moving_average(arr, 3)
+    max_env = float(np.max(arr))
+    if max_env <= 1e-9:
+        return 0.0, 0.45
+    arr = arr / max_env
+
+    beat_sec = 60.0 / max(1.0, bpm)
+    search_until = min(len(arr), int((8.0 * sample_rate) / hop))
+    threshold = max(0.28, float(np.percentile(arr[:search_until], 78)))
+
+    best_index = 0
+    best_score = -1.0
+    for index in range(search_until):
+        value = float(arr[index])
+        if value < threshold:
+            continue
+        time = times[index]
+        early_bonus = max(0.0, 1.0 - time / 8.0) * 0.18
+        score = value + early_bonus
+        if score > best_score:
+            best_score = score
+            best_index = index
+
+    first_peak_sec = times[best_index] if best_score >= 0 else 0.0
+
+    # Keep the grid start close to the song start. If the first clear hit is not
+    # beat 1, fold it back into the tempo period so Flutter can still highlight
+    # the correct beat grid from the beginning.
+    if first_peak_sec > beat_sec * 1.35:
+        first_peak_sec = first_peak_sec % beat_sec
+
+    first_peak_sec = max(0.0, min(12.0, first_peak_sec))
+    confidence = max(0.45, min(0.95, 0.52 + max(0.0, best_score) * 0.32))
+    return first_peak_sec, confidence
+
+
 def _analyze_bar_chords_numpy(
     audio: np.ndarray,
     sample_rate: int,
@@ -449,15 +546,19 @@ def _analyze_bar_chords_numpy(
     beats_per_bar: int,
     worship_clean_mode: bool,
     high_confidence: int,
+    grid_start_sec: float = 0.0,
 ) -> list[ChordEvent]:
     bar_duration = (60.0 / max(1.0, bpm)) * beats_per_bar
-    total_bars = min(240, max(1, int(math.ceil(duration_sec / bar_duration))))
+    grid_start_sec = max(0.0, min(max(0.0, duration_sec - 0.25), float(grid_start_sec or 0.0)))
+    total_bars = min(240, max(1, int(math.ceil((duration_sec - grid_start_sec) / bar_duration)) + 1))
 
     events: list[ChordEvent] = []
     previous_chord = ""
 
     for bar_index in range(total_bars):
-        start = bar_index * bar_duration
+        start = grid_start_sec + bar_index * bar_duration
+        if start >= duration_sec:
+            break
         end = min(duration_sec, start + bar_duration)
         chord, confidence = _estimate_chord_for_range(
             audio=audio,
@@ -676,10 +777,24 @@ def _normalize_chord_basic(chord: str) -> str:
     return f"{root}m" if suffix.startswith("m") and not suffix.startswith("maj") else root
 
 
-def _build_progression_events(key_hint: str, duration_sec: float, bpm: float, beats_per_bar: int, source: str, confidence: int) -> list[ChordEvent]:
+def _build_progression_events(key_hint: str, duration_sec: float, bpm: float, beats_per_bar: int, source: str, confidence: int, grid_start_sec: float = 0.0) -> list[ChordEvent]:
     bar_duration = (60.0 / max(1.0, bpm)) * max(1, beats_per_bar)
-    total_bars = min(240, max(1, int(math.ceil(duration_sec / bar_duration))))
-    return [ChordEvent(start=bar_index * bar_duration, chord=_progression_chord_for_bar(key_hint, bar_index), confidence=confidence, source=source) for bar_index in range(total_bars)]
+    grid_start_sec = max(0.0, min(max(0.0, duration_sec - 0.25), float(grid_start_sec or 0.0)))
+    total_bars = min(240, max(1, int(math.ceil((duration_sec - grid_start_sec) / bar_duration)) + 1))
+    events: list[ChordEvent] = []
+    for bar_index in range(total_bars):
+        start = grid_start_sec + bar_index * bar_duration
+        if start >= duration_sec:
+            break
+        events.append(
+            ChordEvent(
+                start=start,
+                chord=_progression_chord_for_bar(key_hint, bar_index),
+                confidence=confidence,
+                source=source,
+            )
+        )
+    return events
 
 
 def _progression_chord_for_bar(key_hint: str, bar_index: int) -> str:
@@ -736,6 +851,10 @@ def _events_to_markers(events: list[ChordEvent], song_uid: str, bpm: float, high
     markers: list[dict[str, Any]] = []
     for index, event in enumerate(events):
         confidence = max(1, min(99, int(event.confidence)))
+        if index + 1 < len(events):
+            duration_ms = max(1, int(round((events[index + 1].start - event.start) * 1000)))
+        else:
+            duration_ms = max(1, int(round((60.0 / max(1.0, bpm)) * 1000)))
         if confidence >= high_confidence:
             status = "High Confidence"
         elif confidence >= 70:
@@ -747,6 +866,7 @@ def _events_to_markers(events: list[ChordEvent], song_uid: str, bpm: float, high
             "timeMs": int(round(event.start * 1000)),
             "chord": event.chord,
             "note": f"{status} • {confidence}% • {event.source} • BPM {bpm:.1f}",
+            "durationMs": duration_ms,
             "confidence": confidence,
             "source": event.source,
         })

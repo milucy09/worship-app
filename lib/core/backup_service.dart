@@ -37,6 +37,7 @@ class BackupService {
   Future<String> exportBackup({
     required List<WorshipSong> songs,
     required List<WorshipLineup> lineups,
+    bool includeAudio = false,
   }) async {
     final archive = Archive();
     final songJson = <Map<String, dynamic>>[];
@@ -48,12 +49,14 @@ class BackupService {
 
       final audioPath = song.audioPath;
 
-      if (audioPath != null && audioPath.isNotEmpty) {
+      // Audio files can make backups very large and can close/crash the app
+      // on phones while ZIP encoding happens in memory. The normal Create
+      // Backup action is now lightweight by default: songs + lineups only.
+      if (includeAudio && audioPath != null && audioPath.isNotEmpty) {
         final file = File(audioPath);
 
         if (await file.exists()) {
-          final filename =
-              '${song.uid}${p.extension(audioPath)}';
+          final filename = '${song.uid}${p.extension(audioPath)}';
 
           final archivePath = 'audio/$filename';
           final bytes = await file.readAsBytes();
@@ -74,12 +77,11 @@ class BackupService {
 
     final manifest = <String, dynamic>{
       'format': 'worship-team-backup',
-      'version': 1,
+      'version': 2,
       'createdAt': DateTime.now().toIso8601String(),
+      'includesAudio': includeAudio,
       'songs': songJson,
-      'lineups': lineups
-          .map((item) => item.toJson())
-          .toList(),
+      'lineups': lineups.map((item) => item.toJson()).toList(),
     };
 
     final manifestBytes = utf8.encode(
@@ -112,13 +114,13 @@ class BackupService {
     await SharePlus.instance.share(
       ShareParams(
         subject: 'Worship Team Chords backup',
-        text:
-            'Backup containing songs, lineups and attached practice audio.',
+        text: includeAudio
+            ? 'Backup containing songs, lineups and attached practice audio.'
+            : 'Backup containing songs and lineups. Local MP3/audio files are not included to keep the backup safe and lightweight.',
         files: <XFile>[
           XFile(path),
         ],
-        sharePositionOrigin:
-            const Rect.fromLTWH(0, 0, 1, 1),
+        sharePositionOrigin: const Rect.fromLTWH(0, 0, 1, 1),
       ),
     );
 
@@ -174,8 +176,7 @@ class BackupService {
       );
     }
 
-    final appDir =
-        await getApplicationDocumentsDirectory();
+    final appDir = await getApplicationDocumentsDirectory();
 
     final audioDir = Directory(
       p.join(appDir.path, 'audio'),
@@ -185,24 +186,20 @@ class BackupService {
 
     final songs = <WorshipSong>[];
 
-    final rawSongs =
-        (manifest['songs'] as List<dynamic>?) ??
-            const <dynamic>[];
+    final rawSongs = (manifest['songs'] as List<dynamic>?) ?? const <dynamic>[];
 
     for (final raw in rawSongs) {
       final json = Map<String, dynamic>.from(
         raw as Map,
       );
 
-      final backupAudioName =
-          json.remove('backupAudioName') as String?;
+      final backupAudioName = json.remove('backupAudioName') as String?;
 
       if (backupAudioName != null) {
         ArchiveFile? audioEntry;
 
         for (final entry in archive) {
-          if (entry.name ==
-              'audio/$backupAudioName') {
+          if (entry.name == 'audio/$backupAudioName') {
             audioEntry = entry;
             break;
           }
@@ -228,8 +225,7 @@ class BackupService {
     }
 
     final rawLineups =
-        (manifest['lineups'] as List<dynamic>?) ??
-            const <dynamic>[];
+        (manifest['lineups'] as List<dynamic>?) ?? const <dynamic>[];
 
     final lineups = rawLineups
         .map(
